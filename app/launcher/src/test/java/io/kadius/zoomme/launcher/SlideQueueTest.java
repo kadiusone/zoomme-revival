@@ -34,6 +34,8 @@ public final class SlideQueueTest {
         testPreviousAfterBoundaryReturnsOldPassLast();
         testNextAfterPreviousReturnsFirstOfNewPass();
         testReplaceItemsCurrentDeletedGoesToSurvivingSuccessor();
+        testSequentialRefreshUsesNewOrder();
+        testUnchangedRefreshKeepsBoundaryHistory();
         if (failures > 0) {
             System.out.println("FAILED: " + failures + " test(s)");
             System.exit(1);
@@ -327,17 +329,43 @@ public final class SlideQueueTest {
     }
 
     private static void testReplaceItemsCurrentDeletedGoesToSurvivingSuccessor() {
-        SlideQueue q = new SlideQueue(1L); // sequential
-        q.replaceItems(list("a", "b", "c", "d"), false);
-        check("b".equals(q.next()), "moved to b");
-        // Current b and next c are both removed; the cursor must land on the further survivor d,
-        // not rewind to the already shown photo a.
-        String kept = q.replaceItems(list("a", "d", "e"), true);
-        check("d".equals(kept), "replaceItems returns further survivor d after current+next removed");
-        check("d".equals(q.currentId()), "currentId is survivor d");
-        check(q.passPosition() == 1, "cursor at survivor d, not rewound to a");
-        check(!q.passOrder().contains("b") && !q.passOrder().contains("c"),
-            "removed b and c skipped");
-        check(q.passOrder().contains("e"), "new e appended");
+        SlideQueue q = new SlideQueue(42L);
+        q.setMode(SlideQueue.MODE_SHUFFLE);
+        q.replaceItems(list("a", "b", "c", "d", "e"), false);
+        List<String> order = q.passOrder();
+        q.next();
+        String survivor = order.get(3);
+        q.replaceItems(list(order.get(0), survivor, order.get(4), "new"), true);
+        check(survivor.equals(q.currentId()), "refresh skips two removed photos to the next survivor");
+        check(order.get(4).equals(q.next()), "remaining old photo comes before the new photo");
+        check("new".equals(q.next()), "new photo ends this pass");
+    }
+
+    private static void testSequentialRefreshUsesNewOrder() {
+        SlideQueue q = new SlideQueue(1L);
+        q.replaceItems(list("a", "b", "c"), false);
+        q.next();
+        q.replaceItems(list("b", "c", "a"), true);
+        check("b".equals(q.currentId()), "sequential refresh preserves the displayed ID");
+        check("c".equals(q.next()), "sequential refresh follows the new album order");
+        q.replaceItems(list("a", "b"), true);
+        check("a".equals(q.currentId()), "sequential refresh starts at first ID if current disappears");
+    }
+
+    private static void testUnchangedRefreshKeepsBoundaryHistory() {
+        SlideQueue q = new SlideQueue(42L);
+        q.setMode(SlideQueue.MODE_SHUFFLE);
+        List<String> ids = list("a", "b", "c", "d");
+        q.replaceItems(ids, false);
+        List<String> old = q.passOrder();
+        for (int i = 1; i < ids.size(); i++) {
+            q.next();
+        }
+        String first = q.next();
+        q.replaceItems(ids, true);
+        check(old.get(3).equals(q.previous()), "unchanged refresh retains the previous pass");
+        check(old.get(2).equals(q.previous()), "previous keeps browsing the old pass");
+        check(old.get(3).equals(q.next()), "next finishes the old pass at the proper position");
+        check(first.equals(q.next()), "next returns to the new pass without reshuffling");
     }
 }

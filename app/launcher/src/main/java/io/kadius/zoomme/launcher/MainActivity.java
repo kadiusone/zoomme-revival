@@ -30,6 +30,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.HashSet;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.io.File;
@@ -48,6 +49,7 @@ public final class MainActivity extends Activity {
     private final Handler handler = new Handler();
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private SlideQueue slideQueue;
+    private final HashSet<String> unavailablePhotos = new HashSet<String>();
     private boolean showingPhotos, active, loading, remoteMode;
     private GatewayClient gateway;
     private long refreshedAt;
@@ -84,17 +86,12 @@ public final class MainActivity extends Activity {
             if (!active || !showingPhotos || loading) {
                 return;
             }
-            if (remoteMode && android.os.SystemClock.elapsedRealtime() - refreshedAt > 60000) {
-                loadRemote(generation, false);
+            if (remoteMode && (slideQueue.isEmpty()
+                    || android.os.SystemClock.elapsedRealtime() - refreshedAt > 60000)) {
+                loadRemote(true);
+                return;
             }
-            String id = slideQueue == null ? null : slideQueue.next();
-            if (id == null) {
-                if (remoteMode) {
-                    openRemote();
-                }
-            } else {
-                showCurrent();
-            }
+            showNextAvailablePhoto();
         }
     };
     private final Runnable returnToSlideshow = new Runnable() {
@@ -620,6 +617,7 @@ public final class MainActivity extends Activity {
         handler.removeCallbacks(tick);
         releasePhoto();
         slideQueue = new SlideQueue(android.os.SystemClock.elapsedRealtime());
+        unavailablePhotos.clear();
         loadOrder();
         final int token = ++generation;
         loading = true;
@@ -654,7 +652,7 @@ public final class MainActivity extends Activity {
         });
         control("Poprzednie", new Runnable() {
             public void run() {
-                if (slideQueue != null) {
+                if (!loading && slideQueue != null) {
                     slideQueue.previous();
                     showCurrent();
                 }
@@ -662,11 +660,8 @@ public final class MainActivity extends Activity {
         });
         control("Następne  ›", new Runnable() {
             public void run() {
-                if (slideQueue != null) {
-                    String id = slideQueue.next();
-                    if (id != null) {
-                        showCurrent();
-                    }
+                if (!loading && slideQueue != null) {
+                    showNextAvailablePhoto();
                 }
             }
         });
@@ -693,7 +688,7 @@ public final class MainActivity extends Activity {
         setContentView(root);
         setPhotoControlsVisible(!remote);
         if (remote) {
-            loadRemote(token, true);
+            loadRemote(false);
             return;
         }
         worker.execute(new Runnable() {
@@ -976,12 +971,14 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void loadRemote(final int token, final boolean showCurrent) {
+    private void loadRemote(final boolean advanceAfterRefresh) {
         final GatewayClient client = gateway;
+        final int token = generation;
+        loading = true;
         worker.execute(new Runnable() {
             public void run() {
                 ArrayList<String> items;
-                boolean refreshOk = false;
+                boolean refreshOk;
                 try {
                     items = client.refresh();
                     refreshOk = true;
@@ -996,31 +993,49 @@ public final class MainActivity extends Activity {
                         if (token != generation || !showingPhotos || !remoteMode) {
                             return;
                         }
-                        slideQueue.replaceItems(found, true);
+                        String before = slideQueue.currentId();
+                        String current = slideQueue.replaceItems(found, true);
+                        unavailablePhotos.clear();
                         refreshedAt = android.os.SystemClock.elapsedRealtime();
                         loading = false;
-                        if (slideQueue.isEmpty()) {
+                        if (current == null) {
                             releasePhoto();
-                            if (ok) {
-                                photoStatus.setText("Album jest pusty.");
-                            } else {
-                                photoStatus.setText(found.isEmpty()
-                                        ? "Brak połączenia z gateway i pusty cache."
-                                        : "Odtwarzam z cache (brak połączenia z gateway).");
-                            }
+                            photoStatus.setText(ok ? "Album jest pusty."
+                                    : "Brak połączenia z gateway i pusty cache.");
                             photoStatus.setVisibility(View.VISIBLE);
                             scheduleAdvance();
-                        } else if (showCurrent) {
-                            photoStatus.setVisibility(View.GONE);
+                            return;
+                        }
+                        if (!ok) {
+                            Toast.makeText(MainActivity.this, "Odtwarzam z cache (brak połączenia z gateway).",
+                                    Toast.LENGTH_SHORT).show();
+                        }
+                        if (advanceAfterRefresh && current.equals(before)) {
+                            showNextAvailablePhoto();
+                        } else {
                             showCurrent();
                         }
-                        // When invoked from the scheduled advance the queue is refreshed in the
-                        // background; the scheduled step already shows the next photo, so we do not
-                        // re-show the current one and avoid duplicating an unchanged slide.
                     }
                 });
             }
         });
+    }
+
+    private void showNextAvailablePhoto() {
+        // The remainder of this pass and one complete new pass cover every photo.
+        int limit = 2 * slideQueue.size();
+        for (int attempt = 0; attempt < limit; attempt++) {
+            String id = slideQueue.next();
+            if (id != null && !unavailablePhotos.contains(id)) {
+                showCurrent();
+                return;
+            }
+        }
+        photoStatus.setText("Brak dostępnych zdjęć.");
+        photoStatus.setVisibility(View.VISIBLE);
+        if (remoteMode) {
+            scheduleAdvance();
+        }
     }
 
     private void showCurrent() {
@@ -1066,12 +1081,13 @@ public final class MainActivity extends Activity {
                         }
                         loading = false;
                         if (b != null) {
+                            unavailablePhotos.remove(path);
                             releasePhoto();
                             displayed = b;
                             image.setImageBitmap(b);
                             photoStatus.setVisibility(View.GONE);
                         } else {
-                            releasePhoto();
+                            unavailablePhotos.add(path);
                             photoStatus.setText("Nie udało się odczytać zdjęcia");
                             photoStatus.setVisibility(View.VISIBLE);
                         }
@@ -1105,13 +1121,14 @@ public final class MainActivity extends Activity {
                         }
                         loading = false;
                         if (result != null) {
+                            unavailablePhotos.remove(id);
                             releasePhoto();
                             displayed = result;
                             image.setImageBitmap(result);
                             updatePhotoBackdrop();
                             photoStatus.setVisibility(View.GONE);
                         } else {
-                            releasePhoto();
+                            unavailablePhotos.add(id);
                             photoStatus.setText("Nie udało się odczytać zdjęcia");
                             photoStatus.setVisibility(View.VISIBLE);
                         }

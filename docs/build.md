@@ -29,21 +29,15 @@ javac app/launcher/src/main/java/io/kadius/zoomme/launcher/SlideQueue.java \
 java -cp /tmp/sq-classes io.kadius.zoomme.launcher.SlideQueueTest
 ```
 
-Build the launcher (API 17):
-
-```sh
-JAVA_HOME="$PWD/.toolchain/jdk17" ANDROID_HOME="$PWD/.toolchain/android-sdk" bash tools/build-launcher.sh
-```
-
 On the frame, **Immich** opens the album setup. **Harmonogram** opens the screen schedule and **Opcje pokazu** exposes slideshow controls. After installing a new APK, Android may ask again which Home app to use.
 
 ## Manual device scenario (not executed)
 
-The slideshow ordering setting can be verified on a device without the gateway:
+Use local photos for steps 1–4 and a gateway album for steps 5–6.
 
 1. Open the launcher, choose **Zdjęcia** to start a local slideshow from DCIM/ZOOM.ME or Pictures/ZoomMe.
 2. Open **Ustawienia → Opcje pokazu** (also reachable from the Home Assistant panel) and switch between **Sekwencyjnie** and **Losowy**.
-3. With **Losowy** and at least 4 photos, walk one full pass; the order must be deterministic for a saved preference, differ from the input order, and cover every photo exactly once before a new pass starts.
+3. With **Losowy** and at least 4 photos, walk one full pass; it must cover every available photo once before a new pass starts. Restart the launcher and confirm that the ordering preference is still set to **Losowy**.
 4. At a pass boundary, **Poprzednie** returns to the actual last photo of the previous pass, and **Następne** returns to the first photo of the new pass without re-shuffling.
 5. Remove the currently shown photo and its successor from the album; playback continues at the next surviving photo instead of rewinding.
 6. With Wi-Fi down, the frame continues from the cached preview; an empty album reports "Album jest pusty." (gateway reachable) or "Brak połączenia z gateway i pusty cache." (offline).

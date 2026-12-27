@@ -15,8 +15,7 @@ import java.util.Random;
  * previously seen photo). {@link #replaceItems} swaps the underlying list while keeping the
  * displayed photo until the next step.
  *
- * <p>Pass boundaries are tracked with a separate history stack: crossing forward pushes the
- * finished pass, and {@code previous()} at the start of a new pass returns to the actual last
+ * <p>The most recent finished pass is retained so that {@code previous()} at the start of a new pass returns to the actual last
  * photo of the previous pass instead of repositioning inside the new pass.
  */
 public final class SlideQueue {
@@ -28,16 +27,8 @@ public final class SlideQueue {
     private int pos = -1;
     private String mode = MODE_SEQUENTIAL;
     private final Random rng;
-    /** Finished passes, newest last. Each entry is an independent snapshot. */
-    private final ArrayList<ArrayList<String>> passHistory = new ArrayList<ArrayList<String>>();
-    /** Positions within the corresponding entries of {@link #passHistory}. */
-    private final ArrayList<Integer> passHistoryPos = new ArrayList<Integer>();
-    /**
-     * Pass to return to on the next {@link #next()} after {@link #previous()} crossed back across
-     * a boundary, plus the position to show there.
-     */
+    private ArrayList<String> previousPass;
     private ArrayList<String> forwardPass;
-    private int forwardPassPos;
 
     public SlideQueue(long seed) {
         this.rng = new Random(seed);
@@ -53,7 +44,12 @@ public final class SlideQueue {
             return;
         }
         this.mode = m;
+        clearHistory();
         rebuildPass(true);
+        if (MODE_SHUFFLE.equals(mode) && pos > 0) {
+            pass.add(0, pass.remove(pos));
+            pos = 0;
+        }
     }
 
     public boolean isEmpty() {
@@ -97,80 +93,58 @@ public final class SlideQueue {
      */
     public String replaceItems(List<String> ids, boolean keepCurrent) {
         String current = currentId();
-        boolean passWasEmpty = pass.isEmpty();
-
-        ArrayList<String> oldPassSnapshot = null;
-        int oldCurrentPassPos = -1;
-        if (keepCurrent) {
-            oldPassSnapshot = new ArrayList<String>(pass);
-            oldCurrentPassPos = pos;
-        }
-
-        ArrayList<String> nextMaster = new ArrayList<String>();
-        for (int i = 0; i < master.size(); i++) {
-            String id = master.get(i);
-            if (indexOf(ids, id) >= 0) {
-                nextMaster.add(id);
+        ArrayList<String> incoming = new ArrayList<String>();
+        for (String id : ids) {
+            if (!incoming.contains(id)) {
+                incoming.add(id);
             }
         }
-        for (int i = 0; i < ids.size(); i++) {
-            String id = ids.get(i);
-            if (indexOf(nextMaster, id) < 0) {
-                nextMaster.add(id);
-            }
+        if (keepCurrent && master.equals(incoming)) {
+            return current;
         }
+
+        if (MODE_SEQUENTIAL.equals(mode) || !keepCurrent || pass.isEmpty()) {
+            clearHistory();
+            master.clear();
+            master.addAll(incoming);
+            rebuildPass(keepCurrent);
+            return currentId();
+        }
+
+        ArrayList<String> oldPass = new ArrayList<String>(pass);
+        int oldPos = pos;
+        ArrayList<String> added = new ArrayList<String>(incoming);
+        added.removeAll(master);
+        boolean membershipChanged = !added.isEmpty() || incoming.size() != master.size();
         master.clear();
-        master.addAll(nextMaster);
-
-        boolean currentPresent = current != null && indexOf(master, current) >= 0;
-
-        ArrayList<String> survivors = new ArrayList<String>();
-        for (int i = 0; i < pass.size(); i++) {
-            String id = pass.get(i);
-            if (indexOf(master, id) >= 0) {
-                survivors.add(id);
+        master.addAll(incoming);
+        if (membershipChanged) {
+            clearHistory();
+        }
+        pass.retainAll(incoming);
+        pass.addAll(added);
+        pos = indexOf(pass, current);
+        if (pos >= 0) {
+            return currentId();
+        }
+        // Keep the remaining part of this pass ahead of newly added photos.
+        for (int i = oldPos + 1; i < oldPass.size(); i++) {
+            pos = indexOf(pass, oldPass.get(i));
+            if (pos >= 0) {
+                return currentId();
             }
         }
-        pass.clear();
-        pass.addAll(survivors);
-        for (int i = 0; i < master.size(); i++) {
-            String id = master.get(i);
-            if (indexOf(pass, id) < 0) {
-                pass.add(id);
-            }
-        }
-
-        if (MODE_SHUFFLE.equals(mode) && passWasEmpty) {
-            Collections.shuffle(pass, rng);
-        }
-
-        if (keepCurrent && currentPresent) {
-            pos = indexOf(pass, current);
-            if (pos < 0) {
-                pos = 0;
-            }
-        } else if (keepCurrent && !currentPresent && oldPassSnapshot != null
-                && !pass.isEmpty() && oldCurrentPassPos >= 0) {
-            // Current photo was removed: advance to the next surviving photo of this pass,
-            // wrapping around, instead of rewinding to an already shown photo. If the immediate
-            // successor was also deleted, keep searching until a surviving photo is found.
-            int m = oldPassSnapshot.size();
-            int successorPos = -1;
-            for (int step = 1; step <= m; step++) {
-                String cand = oldPassSnapshot.get((oldCurrentPassPos + step) % m);
-                if (indexOf(pass, cand) >= 0) {
-                    successorPos = indexOf(pass, cand);
-                    break;
-                }
-            }
-            pos = successorPos >= 0 ? successorPos : 0;
+        if (!added.isEmpty()) {
+            pos = indexOf(pass, added.get(0));
         } else {
-            pos = pass.isEmpty() ? -1 : 0;
-        }
-        if (pass.isEmpty()) {
-            pos = -1;
+            rebuildPass(false);
         }
         return currentId();
+    }
+
+    private void clearHistory() {
+        previousPass = null;
+        forwardPass = null;
     }
 
     /**
@@ -179,15 +153,6 @@ public final class SlideQueue {
      * that ended the previous pass (when there are at least 2 photos).
      */
     public String next() {
-        // Return forward to the pass we left when going back across a boundary.
-        if (forwardPass != null) {
-            pass.clear();
-            pass.addAll(forwardPass);
-            pos = forwardPassPos;
-            forwardPass = null;
-            forwardPassPos = 0;
-            return pass.get(pos);
-        }
         if (pass.isEmpty()) {
             pos = -1;
             return null;
@@ -199,12 +164,14 @@ public final class SlideQueue {
         }
         int nextPos = pos + 1;
         if (nextPos >= n) {
-            // Cross forward: remember the finished pass as separate history.
-            passHistory.add(new ArrayList<String>(pass));
-            passHistoryPos.add(pos);
-            String lastId = pass.get(n - 1);
-            if (MODE_SHUFFLE.equals(mode) && n >= 2) {
-                shufflePassExcluding(lastId);
+            if (forwardPass != null) {
+                previousPass = new ArrayList<String>(pass);
+                pass.clear();
+                pass.addAll(forwardPass);
+                forwardPass = null;
+            } else if (MODE_SHUFFLE.equals(mode) && n >= 2) {
+                previousPass = new ArrayList<String>(pass);
+                shufflePassExcluding(pass.get(n - 1));
             } else {
                 rebuildPass(false);
             }
@@ -235,18 +202,14 @@ public final class SlideQueue {
             pos = pass.size() - 1;
             return pass.get(pos);
         }
-        // pos == 0: cross back to the previous pass via the separate history state rather than
-        // repositioning inside the new pass.
-        if (!passHistory.isEmpty()) {
+        if (previousPass != null) {
             forwardPass = new ArrayList<String>(pass);
-            forwardPassPos = 0;
-            int lastIdx = passHistory.size() - 1;
             pass.clear();
-            pass.addAll(passHistory.remove(lastIdx));
-            pos = passHistoryPos.remove(lastIdx);
-            return pass.get(pos);
+            pass.addAll(previousPass);
+            previousPass = null;
+        } else if (MODE_SHUFFLE.equals(mode)) {
+            return currentId();
         }
-        // No history: wrap to the end of the current pass (manual rewind).
         pos = pass.size() - 1;
         return pass.get(pos);
     }

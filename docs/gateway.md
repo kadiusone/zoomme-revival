@@ -19,8 +19,8 @@ The frame caches up to 60 previews or 64 MiB after viewing them. Offline playbac
 
 - A refresh that returns an empty album is reported as **"Album jest pusty."** — this is a successful, distinct outcome from a network or parse error.
 - When the gateway is unreachable or the album cannot be parsed, the frame falls back to the photos available in the local cache and reports **"Odtwarzam z cache (brak połączenia z gateway)."** If there is no cache either, it reports **"Brak połączenia z gateway i pusty cache."**
-- The gateway API, the management protocol and ZM-02/ZM-03 are unchanged; no field was added to the remotely signed settings. The ordering preference is local only.
-- Corrupted images are reported once and skipped without looping; auto-advance moves to the next photo.
+- The frame stores the ordering preference locally.
+- Auto-advance skips unreadable photos and retries them after a catalogue refresh.
 
 ## Proxmox
 
