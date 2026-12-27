@@ -39,9 +39,15 @@ if action == 'status':
     print(json.dumps(result))
     sys.exit(0)
 
-root.mkdir(mode=0o750, exist_ok=True)
 group = grp.getgrnam('zoomme').gr_gid
-os.chown(root, 0, group)
+try:
+    root.mkdir(mode=0o750)
+except FileExistsError:
+    pass
+else:
+    os.chown(root, 0, group)
+if action == 'settings' and root.stat().st_uid != 0:
+    sys.exit('This gateway uses the settings signer. Pass --gateway-signer.')
 
 def save(path, data):
     fd, temp = tempfile.mkstemp(dir=root)
@@ -56,7 +62,7 @@ def save(path, data):
     finally:
         Path(temp).unlink(missing_ok=True)
 
-with (root / '.publish.lock').open('w') as lock:
+with (root / '.publish.lock').open('a') as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     raw = sys.stdin.buffer.readline(32769)
     if len(raw) > 32768:
@@ -83,7 +89,12 @@ with (root / '.publish.lock').open('w') as lock:
 
 
 def gateway(args, operation, data=None):
-    cmd = ['pct', 'exec', str(args.ctid), '--', '/usr/bin/python3', '-c', REMOTE, operation]
+    cmd = ['pct', 'exec', str(args.ctid), '--']
+    if operation == 'gateway-settings':
+        cmd += ['/usr/sbin/runuser', '-u', 'zoomme-settings', '--', '/usr/bin/python3',
+                '/opt/zoomme-gateway/settings_panel.py', 'publish']
+    else:
+        cmd += ['/usr/bin/python3', '-c', REMOTE, operation]
     return subprocess.run(
         ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
          args.host, shlex.join(cmd)],
@@ -172,6 +183,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--host', required=True, help='Proxmox SSH destination, e.g. root@pve.lan')
     parser.add_argument('--ctid', type=int, required=True)
+    parser.add_argument('--gateway-signer', action='store_true', help='Use the LAN panel signer for settings')
     sub = parser.add_subparsers(dest='operation', required=True)
     sub.add_parser('status', help='pokaż ostatnio opublikowane ustawienia i APK')
     settings = sub.add_parser('settings', help='opublikuj wybrane ustawienia ramki')
@@ -184,7 +196,7 @@ def main():
     release = sub.add_parser('publish', help='zweryfikuj i udostępnij nowe APK')
     release.add_argument('apk', type=Path, nargs='?', default=PROJECT / 'app/build/launcher/zoomme-launcher.apk')
     args = parser.parse_args()
-    if args.operation != 'status' and not KEY.is_file():
+    if (args.operation == 'publish' or (args.operation == 'settings' and not args.gateway_signer)) and not KEY.is_file():
         parser.error('Generate a management key and build the launcher first. See docs/remote-management.md.')
     if args.operation == 'publish':
         payload, apk = get_release(args.apk)
@@ -202,11 +214,17 @@ def main():
         if not changes:
             settings.error('Podaj co najmniej jedno ustawienie do zmiany.')
         previous = current.get('revision', 0)
-        payload = {**DEFAULTS, **current, **changes, 'purpose': 'zoomme-settings-v1',
-                   'revision': max(time.time_ns() // 1000000, previous + 1), 'previous_revision': previous}
+        payload = {**DEFAULTS, **current, **changes}
         if payload['enabled'] and payload['sleep'] == payload['wake']:
             settings.error('Godziny wygaszenia i pobudki muszą się różnić.')
-        gateway(args, 'settings', envelope(payload))
+        if args.gateway_signer:
+            body = {'previous_revision': str(previous), 'settings': {key: payload[key] for key in DEFAULTS}}
+            published = json.loads(gateway(args, 'gateway-settings', json.dumps(body).encode()))
+            payload = published['settings']
+        else:
+            payload.update(purpose='zoomme-settings-v1', previous_revision=previous,
+                           revision=max(time.time_ns() // 1000000, previous + 1))
+            gateway(args, 'settings', envelope(payload))
         status['settings'] = payload
         print('Ustawienia opublikowane.')
     describe(status)

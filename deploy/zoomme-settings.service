@@ -1,0 +1,23 @@
+[Unit]
+Description=Zoom.me LAN panel and settings signer (private Unix socket)
+
+[Service]
+User=zoomme-settings
+Group=www-data
+SupplementaryGroups=zoomme
+EnvironmentFile=/etc/zoomme-settings/panel.env
+ExecStart=/usr/bin/python3 /opt/zoomme-gateway/settings_panel.py serve --authority ${SETTINGS_AUTHORITY}
+RuntimeDirectory=zoomme-settings
+RuntimeDirectoryMode=0750
+UMask=0007
+ProtectSystem=strict
+ReadWritePaths=/etc/zoomme-gateway/management
+InaccessiblePaths=-/etc/zoomme-gateway/config.json -/etc/zoomme-gateway/home.json -/etc/zoomme-gateway/service.env
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_UNIX
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

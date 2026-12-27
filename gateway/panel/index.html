@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zoom.me — Ustawienia ramki</title>
+<link rel="stylesheet" href="/panel.css">
+</head>
+<body>
+<header class="brandline"><div><svg aria-hidden="true" width="26" height="22" viewBox="0 0 26 22" fill="none"><rect x="1" y="1" width="24" height="20" rx="3" stroke="currentColor" stroke-width="2"/><path d="m4 16 6-7 4 5 3-3 5 5" stroke="currentColor" stroke-width="2"/></svg><span class="brand">Zoom.me</span><span class="tag">Sieć lokalna</span></div></header>
+<main class="shell">
+<header class="intro"><div class="eyebrow">Panel domowy</div><h1>Ustawienia ramki</h1><p>Osoby z dostępem do tego panelu w dozwolonej sieci mogą zmieniać ustawienia bez logowania.</p></header>
+<div class="grid">
+<aside class="paper status" aria-labelledby="statusTitle"><h2 id="statusTitle">Status ustawień</h2><dl><dt>Rewizja na gatewayu</dt><dd id="rev">—</dd><dt>Potwierdzenie zastosowania</dt><dd id="frame">—</dd></dl></aside>
+<div class="editor">
+<noscript><p class="notice">Aby edytować ustawienia, włącz JavaScript w przeglądarce.</p></noscript>
+<div id="notice" class="notice" hidden><strong id="message" tabindex="-1" aria-describedby="detail"></strong><p id="detail"></p><ul id="diff" class="diff" hidden></ul><button id="reload" type="button" hidden></button><button id="review" type="button" hidden>Przenieś moje zmiany do edycji</button></div>
+<div id="live" class="sr" role="status" aria-atomic="true"></div>
+<form id="form" class="paper" novalidate hidden>
+<fieldset id="lock" aria-label="Ustawienia ramki">
+<section class="group" aria-labelledby="screen"><h2 id="screen" tabindex="-1">Harmonogram ekranu</h2><label class="choice"><input id="enabled" type="checkbox"><strong>Włącz harmonogram snu</strong></label><div class="fields" id="hours">
+<div><label class="label" for="sleep">Godzina snu</label><input id="sleep" type="time" step="60" aria-describedby="overnight sleepError"><div class="error" id="sleepError" hidden></div></div>
+<div><label class="label" for="wake">Godzina pobudki</label><input id="wake" type="time" step="60" aria-describedby="overnight wakeError"><div class="error" id="wakeError" hidden></div></div></div><p class="hint" id="overnight">Według czasu lokalnego ramki. Ustawienie 23:00–07:00 działa przez północ.</p></section>
+<section class="group" aria-labelledby="photo"><h2 id="photo">Dopasowanie zdjęcia</h2><fieldset class="stack"><legend class="sr">Tryb dopasowania zdjęcia</legend><label class="choice option"><input type="radio" name="fit" value="whole" checked><span><strong>Całe zdjęcie</strong><small>Bez przycinania; mogą pojawić się pasy.</small></span></label><label class="choice option"><input type="radio" name="fit" value="crop"><span><strong>Wypełnij ekran</strong><small>Bez pasów; brzegi zdjęcia mogą być przycięte.</small></span></label></fieldset></section>
+<section class="group" aria-labelledby="timing"><h2 id="timing">Czasy wyświetlania</h2><div class="fields">
+<div><label class="label" for="slides">Czas slajdu (s)</label><input id="slides" type="text" inputmode="numeric" aria-describedby="slideHint slidesError"><small id="slideHint">Od 5 do 120 sekund.</small><div class="error" id="slidesError" hidden></div></div>
+<div><label class="label" for="panel">Czas panelu czujników (s)</label><input id="panel" type="text" inputmode="numeric" aria-describedby="panelHint panelError"><small id="panelHint">Od 10 do 300 sekund bez dotyku.</small><div class="error" id="panelError" hidden></div></div></div></section>
+</fieldset>
+<div class="actions"><span id="draft">Brak zmian do zapisania</span><button id="save" class="primary" type="submit" disabled>Zapisz ustawienia</button></div>
+</form>
+</div>
+</div>
+</main>
+<script src="/panel.js" defer></script>
+</body>
+</html>

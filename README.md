@@ -14,6 +14,7 @@ Zoom.me Revival turns the discontinued Zoom.me ZM7WIFI into a local photo frame.
 2. [Run the gateway and connect Immich](docs/gateway.md).
 3. Optionally [configure the Home Assistant panel](docs/gateway.md#home-assistant-panel).
 4. Optionally [enable remote configuration and OTA](docs/remote-management.md).
+5. Optionally [enable the LAN-only HTTPS settings panel](docs/gateway.md#lan-settings-panel-https).
 
 The launcher interface currently uses Polish. This repository targets the ZM7WIFI and Android API 17. The changes install as an Android app with a companion gateway. The original system and vendor launcher stay on the device.
 
