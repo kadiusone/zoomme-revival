@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Read-only, album-scoped Immich gateway for the legacy photo frame."""
+import argparse
+import hmac
+import json
+import logging
+import re
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+MAX_IMAGE = 8 * 1024 * 1024
+MAX_JSON = 12 * 1024 * 1024
+MANAGEMENT_FILES = {
+    '/v1/manage/settings': 'settings.json',
+    '/v1/manage/release': 'release.json',
+}
+APK_ROUTE = re.compile(r'/v1/manage/apk/([0-9a-f]{64}\.apk)')
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class ImmichGateway:
+    def __init__(self, cfg, opener=None, home=None):
+        address = cfg['immich_url'].rstrip('/')
+        parsed = urlsplit(address)
+        if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise ValueError('Invalid Immich URL')
+        self.api = address if address.endswith('/api') else address + '/api'
+        self.api_key = cfg['immich_api_key']
+        self.token = cfg['frame_token']
+        self.album = cfg['album']
+        if not self.api_key or not self.album or len(self.token) < 24:
+            raise ValueError('API key, album and a frame token of at least 24 characters are required')
+        self.opener = opener or build_opener(NoRedirect())
+        self.lock = threading.Lock()
+        self.expires = 0
+        self.ids = []
+        self.album_id = self.album if UUID.fullmatch(self.album) else None
+        self.home = home
+
+    def authorized(self, value):
+        return hmac.compare_digest(value or '', 'Bearer ' + self.token)
+
+    def request(self, path, limit, accept):
+        req = Request(self.api + path, headers={'x-api-key': self.api_key, 'Accept': accept})
+        with self.opener.open(req, timeout=12) as res:
+            data = res.read(limit + 1)
+            if len(data) > limit:
+                raise ValueError('Upstream response too large')
+            return data, res.headers.get_content_type()
+
+    def json(self, path):
+        return json.loads(self.request(path, MAX_JSON, 'application/json')[0])
+
+    def timeline_photo_ids(self):
+        query = {'albumId': self.album_id, 'isTrashed': 'false'}
+        for bucket in self.json('/timeline/buckets?' + urlencode(query)):
+            params = {**query, 'timeBucket': bucket['timeBucket']}
+            assets = self.json('/timeline/bucket?' + urlencode(params))
+            columns = [assets.get(name) for name in ('id', 'isImage', 'visibility', 'isTrashed')]
+            if not all(isinstance(column, list) for column in columns) or len({len(column) for column in columns}) != 1:
+                raise ValueError('Invalid Immich timeline response')
+            for value, is_image, visibility, is_trashed in zip(*columns):
+                if is_image is True and is_trashed is False and visibility in ('timeline', 'archive') and UUID.fullmatch(value):
+                    yield value
+
+    def photo_ids(self):
+        with self.lock:
+            now = time.monotonic()
+            if now < self.expires:
+                return list(self.ids)
+            if not self.album_id:
+                matches = [a['id'] for a in self.json('/albums') if a.get('albumName') == self.album and UUID.fullmatch(a.get('id', ''))]
+                if len(matches) != 1:
+                    raise ValueError('Album name must match exactly one accessible album')
+                self.album_id = matches[0]
+            info = self.json('/albums/' + self.album_id)
+            ids = []
+            if 'assets' in info:
+                for asset in info['assets']:
+                    value = asset.get('id', '')
+                    if asset.get('type') == 'IMAGE' and UUID.fullmatch(value) and asset.get('visibility') not in ('hidden', 'locked') and not asset.get('isTrashed', False):
+                        ids.append(value)
+            elif info.get('assetCount') != 0:
+                ids.extend(self.timeline_photo_ids())
+            self.ids = list(dict.fromkeys(ids))
+            self.expires = now + 30
+            return list(self.ids)
+
+    def photo(self, value):
+        if not UUID.fullmatch(value) or value not in self.photo_ids():
+            raise KeyError('Photo not in selected album')
+        data, content_type = self.request('/assets/' + value + '/thumbnail?size=preview', MAX_IMAGE, 'image/jpeg,image/webp,image/png')
+        if content_type not in ('image/jpeg', 'image/png', 'image/webp'):
+            raise ValueError('Unsupported image format')
+        return data, content_type
+
+    def home_panel(self):
+        address = self.home['url'].rstrip('/')
+        url = urlsplit(address)
+        if url.scheme != 'https' or not url.hostname or url.username or url.password or url.query or url.fragment:
+            raise ValueError('Invalid Home Assistant URL')
+        # The configured sensors are the only Home Assistant data returned to the frame.
+        rows = []
+        for room in self.home['rooms']:
+            label = json.dumps(room['label'], ensure_ascii=False)
+            temperature = json.dumps(room['temperature'])
+            humidity = json.dumps(room['humidity'])
+            rows.append(
+                '{"label":' + label + ','
+                '"temperature":states(' + temperature + ')|float(none),'
+                '"humidity":states(' + humidity + ')|float(none)}'
+            )
+        template = '{{ [' + ','.join(rows) + '] | to_json }}'
+        req = Request(address + '/api/template', json.dumps({'template': template}).encode(), {
+            'Authorization': 'Bearer ' + self.home['token'],
+            'Content-Type': 'application/json',
+            'User-Agent': 'Zoom.me Gateway',
+        })
+        with self.opener.open(req, timeout=5) as response:
+            data = response.read(32769)
+        if len(data) > 32768:
+            raise ValueError('Home Assistant response too large')
+        return json.loads(data)
+
+
+def handler(gateway, management=None):
+    class Handler(BaseHTTPRequestHandler):
+        def management_file(self):
+            name = MANAGEMENT_FILES.get(self.path)
+            apk = APK_ROUTE.fullmatch(self.path)
+            if name is None and apk is None:
+                return False
+            kind = 'application/json' if name else 'application/vnd.android.package-archive'
+            try:
+                path = management / (name or apk[1])
+                with path.open('rb') as file:
+                    limit = 32768 if name else 4194304
+                    data = file.read(limit + 1)
+            except FileNotFoundError:
+                self.respond(404, b'{"error":"not_found"}')
+                return True
+            if len(data) > limit:
+                raise ValueError('Management file too large')
+            self.respond(200, data, kind)
+            return True
+
+        def respond(self, code, data, kind='application/json'):
+            self.send_response(code)
+            self.send_header('Content-Type', kind)
+            self.send_header('Content-Length', str(len(data)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            try:
+                if self.path == '/health':
+                    self.respond(200, b'{"status":"ok"}')
+                    return
+                if not gateway.authorized(self.headers.get('Authorization')):
+                    self.respond(401, b'{"error":"unauthorized"}')
+                    return
+                if self.path == '/v1/photos':
+                    self.respond(200, json.dumps({'ids': gateway.photo_ids()}).encode())
+                elif self.path == '/v1/home' and gateway.home:
+                    self.respond(200, json.dumps(gateway.home_panel()).encode())
+                elif self.path.startswith('/v1/photo/'):
+                    data, kind = gateway.photo(self.path[len('/v1/photo/'):])
+                    self.respond(200, data, kind)
+                elif management is not None and self.management_file():
+                    return
+                else:
+                    self.respond(404, b'{"error":"not_found"}')
+            except KeyError:
+                self.respond(404, b'{"error":"not_found"}')
+            except (HTTPError, OSError, ValueError, TypeError) as exc:
+                logging.warning('Gateway upstream failure: %s', type(exc).__name__)
+                self.respond(502, b'{"error":"upstream_unavailable"}')
+
+        def log_message(self, fmt, *args):
+            # Never log Authorization headers or album/asset identifiers.
+            logging.info('request from %s', self.client_address[0])
+    return Handler
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--config', type=Path, default=Path(__file__).with_name('config.json'))
+    parser.add_argument('--bind', default='127.0.0.1')
+    parser.add_argument('--port', type=int, default=8787)
+    parser.add_argument('--management', type=Path, default=Path('/etc/zoomme-gateway/management'))
+    opts = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
+    home_config = opts.config.with_name('home.json')
+    home = None
+    if home_config.is_file():
+        try:
+            home = json.loads(home_config.read_text())
+        except (OSError, ValueError):
+            logging.warning('Cannot read Home Assistant configuration')
+    gw = ImmichGateway(json.loads(opts.config.read_text()), home=home)
+    with ThreadingHTTPServer((opts.bind, opts.port), handler(gw, opts.management)) as server:
+        logging.info('Listening on %s:%d', opts.bind, opts.port)
+        server.serve_forever()
+
+
+if __name__ == '__main__':
+    main()

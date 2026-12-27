@@ -1,0 +1,28 @@
+# Zoom.me Revival
+
+Zoom.me Revival turns the discontinued Zoom.me ZM7WIFI into a local photo frame. It runs a native Android launcher on the original Android 4.2.2 firmware and uses a small Python gateway to read a selected Immich album.
+
+- Start the slideshow automatically when the launcher opens. Previously viewed photos can play from the on-device cache when Wi-Fi is down.
+- Choose between edge-to-edge cropping and an uncropped image on a blurred background.
+- Tap a photo to see an optional Home Assistant sensor panel. The slideshow returns after inactivity.
+- Set daily screen sleep and wake times. The schedule operates while the device remains powered.
+- Publish signed settings and app updates through the gateway. Android asks for confirmation before installing an update.
+
+## Get started
+
+1. [Build and install the launcher](docs/build.md).
+2. [Run the gateway and connect Immich](docs/gateway.md).
+3. Optionally [configure the Home Assistant panel](docs/gateway.md#home-assistant-panel).
+4. Optionally [enable remote configuration and OTA](docs/remote-management.md).
+
+The launcher interface currently uses Polish. This repository targets the ZM7WIFI and Android API 17. The changes install as an Android app with a companion gateway. The original system and vendor launcher stay on the device.
+
+## What was tested
+
+A ZM7WIFI ran the Immich slideshow, crop modes, sensor panel, scheduled screen sleep and wake, and a signed app update delivered over Wi-Fi. The slideshow also advanced after restarting the launcher with Wi-Fi disabled. A full power-loss startup remains unverified because the reference frame stayed running on its battery when its cables were disconnected.
+
+Run the gateway tests with:
+
+```sh
+python3 -m unittest discover -s gateway/tests -v
+```

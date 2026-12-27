@@ -1,0 +1,23 @@
+[Unit]
+Description=Zoom.me local Immich album gateway
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/zoomme-gateway/config.json
+
+[Service]
+Type=simple
+User=zoomme
+Group=zoomme
+WorkingDirectory=/opt/zoomme-gateway
+EnvironmentFile=/etc/zoomme-gateway/service.env
+ExecStart=/usr/bin/python3 /opt/zoomme-gateway/server.py --config /etc/zoomme-gateway/config.json --bind ${BIND_ADDRESS} --port 8787
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
