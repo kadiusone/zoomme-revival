@@ -85,8 +85,7 @@ public final class MainActivity extends Activity {
                 return;
             }
             if (remoteMode && android.os.SystemClock.elapsedRealtime() - refreshedAt > 60000) {
-                loadRemote(generation);
-                return;
+                loadRemote(generation, false);
             }
             String id = slideQueue == null ? null : slideQueue.next();
             if (id == null) {
@@ -370,11 +369,13 @@ public final class MainActivity extends Activity {
 
     private void showSettings() {
         new AlertDialog.Builder(this).setTitle("Ustawienia")
-            .setItems(new String[]{"Harmonogram ekranu", "Aktualizacje", "Ustawienia Androida"}, new DialogInterface.OnClickListener() {
+            .setItems(new String[]{"Harmonogram ekranu", "Opcje pokazu", "Aktualizacje", "Ustawienia Androida"}, new DialogInterface.OnClickListener() {
                 public void onClick(DialogInterface dialog, int item) {
                     if (item == 0) {
                         showScreenSchedule();
                     } else if (item == 1) {
+                        showSlideshowOptions();
+                    } else if (item == 2) {
                         showUpdates();
                     } else {
                         launch(new Intent(Settings.ACTION_SETTINGS));
@@ -692,7 +693,7 @@ public final class MainActivity extends Activity {
         setContentView(root);
         setPhotoControlsVisible(!remote);
         if (remote) {
-            loadRemote(token);
+            loadRemote(token, true);
             return;
         }
         worker.execute(new Runnable() {
@@ -975,7 +976,7 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void loadRemote(final int token) {
+    private void loadRemote(final int token, final boolean showCurrent) {
         final GatewayClient client = gateway;
         worker.execute(new Runnable() {
             public void run() {
@@ -999,6 +1000,7 @@ public final class MainActivity extends Activity {
                         refreshedAt = android.os.SystemClock.elapsedRealtime();
                         loading = false;
                         if (slideQueue.isEmpty()) {
+                            releasePhoto();
                             if (ok) {
                                 photoStatus.setText("Album jest pusty.");
                             } else {
@@ -1008,10 +1010,13 @@ public final class MainActivity extends Activity {
                             }
                             photoStatus.setVisibility(View.VISIBLE);
                             scheduleAdvance();
-                        } else {
+                        } else if (showCurrent) {
                             photoStatus.setVisibility(View.GONE);
                             showCurrent();
                         }
+                        // When invoked from the scheduled advance the queue is refreshed in the
+                        // background; the scheduled step already shows the next photo, so we do not
+                        // re-show the current one and avoid duplicating an unchanged slide.
                     }
                 });
             }
@@ -1122,15 +1127,23 @@ public final class MainActivity extends Activity {
     }
 
     private void showSlideshowOptions() {
-        final String[] items = {"Sekwencyjnie", "Losowo"};
-        final int current = slideQueue.mode().equals(ORDER_SHUFFLE) ? 1 : 0;
+        final String[] items = {"Sekwencyjnie", "Losowy"};
+        String currentOrder = ORDER_SEQUENTIAL;
+        if (slideQueue != null) {
+            currentOrder = slideQueue.mode();
+        } else {
+            currentOrder = prefs().getString(PREF_ORDER, ORDER_SEQUENTIAL);
+        }
+        final int current = currentOrder.equals(ORDER_SHUFFLE) ? 1 : 0;
         new AlertDialog.Builder(this).setTitle("Opcje pokazu")
             .setSingleChoiceItems(items, current, new DialogInterface.OnClickListener() {
                 public void onClick(DialogInterface dialog, int which) {
                     dialog.dismiss();
                     String order = (which == 1) ? ORDER_SHUFFLE : ORDER_SEQUENTIAL;
                     prefs().edit().putString(PREF_ORDER, order).apply();
-                    slideQueue.setMode(order);
+                    if (slideQueue != null) {
+                        slideQueue.setMode(order);
+                    }
                 }
             }).show();
     }

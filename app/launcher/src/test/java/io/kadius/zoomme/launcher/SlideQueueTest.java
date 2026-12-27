@@ -30,6 +30,10 @@ public final class SlideQueueTest {
         testReplaceItemsSkipsDeletedAppendsNew();
         testReplaceItemsEmptySuccess();
         testSequentialStableAcrossPasses();
+        testSetModeBeforeReplaceItemsShufflesFirstPass();
+        testPreviousAfterBoundaryReturnsOldPassLast();
+        testNextAfterPreviousReturnsFirstOfNewPass();
+        testReplaceItemsCurrentDeletedGoesToSurvivingSuccessor();
         if (failures > 0) {
             System.out.println("FAILED: " + failures + " test(s)");
             System.exit(1);
@@ -227,5 +231,113 @@ public final class SlideQueueTest {
         }
         check(seen.equals(list("y", "x", "y", "x", "y", "x")),
             "sequential stable y,x,y,x,y,x across passes");
+    }
+
+    private static void testSetModeBeforeReplaceItemsShufflesFirstPass() {
+        SlideQueue q = new SlideQueue(42L);
+        q.setMode(SlideQueue.MODE_SHUFFLE);
+        q.replaceItems(list("a", "b", "c", "d"), false);
+        check(q.mode().equals(SlideQueue.MODE_SHUFFLE), "shuffle mode set before replaceItems");
+        // Fixed seed yields a deterministic first pass that differs from the input order.
+        check(q.passOrder().equals(list("d", "b", "a", "c")),
+            "first pass shuffled to d,b,a,c (seed 42), not a,b,c,d");
+        check(!q.passOrder().equals(list("a", "b", "c", "d")), "first pass differs from input order");
+        check("d".equals(q.currentId()), "first pass starts at d, not input-first a");
+        // Walk the first pass: covers every photo exactly once, no prefix skipped.
+        List<String> seen = new ArrayList<String>();
+        seen.add(q.currentId());
+        boolean wrapped = false;
+        for (int i = 0; i < 6; i++) {
+            String id = q.next();
+            if (id == null) {
+                break;
+            }
+            if (q.passPosition() == 0 && seen.size() > 1) {
+                wrapped = true; // new pass started; id belongs to the next pass
+                break;
+            }
+            check(!seen.contains(id), "shuffle first pass no duplicate (" + id + ")");
+            seen.add(id);
+        }
+        check(wrapped, "shuffle first pass ends and a new pass starts");
+        check(seen.equals(list("d", "b", "a", "c")),
+            "shuffle first pass covers d,b,a,c exactly once");
+        check(new ArrayList<String>(q.passOrder()).containsAll(list("a", "b", "c", "d"))
+                && list("a", "b", "c", "d").containsAll(q.passOrder()),
+            "first pass remains a permutation of the input");
+    }
+
+    private static void testPreviousAfterBoundaryReturnsOldPassLast() {
+        SlideQueue q = new SlideQueue(1L);
+        q.setMode(SlideQueue.MODE_SHUFFLE);
+        q.replaceItems(list("a", "b", "c", "d"), false);
+        // Walk to the end of the first pass; seed 1 ends it on c and starts the new pass on d
+        // with c not last in the new pass ([d, a, c, b]).
+        String oldLast = q.currentId();
+        String newFirst = null;
+        List<String> newPass = null;
+        for (int i = 0; i < q.passSize() + 2; i++) {
+            String id = q.next();
+            if (id == null) {
+                break;
+            }
+            if (q.passPosition() == 0) {
+                newFirst = id;
+                newPass = q.passOrder();
+                break;
+            }
+            oldLast = id;
+        }
+        check(newFirst != null, "a new shuffle pass starts after the old one ends");
+        check(!newFirst.equals(oldLast), "boundary first differs from old pass last");
+        // Previous at the start of the new pass uses the separate history state and returns the
+        // actual last photo of the old pass, without repositioning inside the new pass.
+        check(oldLast.equals(q.previous()),
+            "previous after boundary returns old pass last (" + oldLast + ")");
+        // The cursor is now on the last photo of the old pass (separate history state), not
+        // repositioned inside the new pass.
+        check(oldLast.equals(q.currentId()), "currentId is old pass last (" + oldLast + ")");
+        check(q.passPosition() == q.passSize() - 1, "cursor at last position of old pass");
+    }
+
+    private static void testNextAfterPreviousReturnsFirstOfNewPass() {
+        SlideQueue q = new SlideQueue(1L);
+        q.setMode(SlideQueue.MODE_SHUFFLE);
+        q.replaceItems(list("a", "b", "c", "d"), false);
+        String oldLast = q.currentId();
+        String newFirst = null;
+        for (int i = 0; i < q.passSize() + 2; i++) {
+            String id = q.next();
+            if (id == null) {
+                break;
+            }
+            if (q.passPosition() == 0) {
+                newFirst = id;
+                break;
+            }
+            oldLast = id;
+        }
+        check(newFirst != null, "boundary reached");
+        check(!newFirst.equals(oldLast), "boundary first differs from old pass last");
+        check(oldLast.equals(q.previous()), "previous returns old pass last (" + oldLast + ")");
+        // Next after previous returns to the first photo of the new pass, not a re-shuffle.
+        check(newFirst.equals(q.next()),
+            "next after previous returns first of new pass (" + newFirst + ")");
+        check(q.passPosition() == 0, "cursor at first of new pass");
+    }
+
+    private static void testReplaceItemsCurrentDeletedGoesToSurvivingSuccessor() {
+        SlideQueue q = new SlideQueue(1L); // sequential
+        q.replaceItems(list("a", "b", "c", "d"), false);
+        check("b".equals(q.next()), "moved to b");
+        // Current b and next c are both removed; the cursor must land on the further survivor d,
+        // not rewind to the already shown photo a.
+        String kept = q.replaceItems(list("a", "d", "e"), true);
+        check("d".equals(kept), "replaceItems returns further survivor d after current+next removed");
+        check("d".equals(q.currentId()), "currentId is survivor d");
+        check(q.passPosition() == 1, "cursor at survivor d, not rewound to a");
+        check(!q.passOrder().contains("b") && !q.passOrder().contains("c"),
+            "removed b and c skipped");
+        check(q.passOrder().contains("e"), "new e appended");
     }
 }

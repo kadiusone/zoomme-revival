@@ -36,3 +36,16 @@ JAVA_HOME="$PWD/.toolchain/jdk17" ANDROID_HOME="$PWD/.toolchain/android-sdk" bas
 ```
 
 On the frame, **Immich** opens the album setup. **Harmonogram** opens the screen schedule and **Opcje pokazu** exposes slideshow controls. After installing a new APK, Android may ask again which Home app to use.
+
+## Manual device scenario (not executed)
+
+The slideshow ordering setting can be verified on a device without the gateway:
+
+1. Open the launcher, choose **Zdjęcia** to start a local slideshow from DCIM/ZOOM.ME or Pictures/ZoomMe.
+2. Open **Ustawienia → Opcje pokazu** (also reachable from the Home Assistant panel) and switch between **Sekwencyjnie** and **Losowy**.
+3. With **Losowy** and at least 4 photos, walk one full pass; the order must be deterministic for a saved preference, differ from the input order, and cover every photo exactly once before a new pass starts.
+4. At a pass boundary, **Poprzednie** returns to the actual last photo of the previous pass, and **Następne** returns to the first photo of the new pass without re-shuffling.
+5. Remove the currently shown photo and its successor from the album; playback continues at the next surviving photo instead of rewinding.
+6. With Wi-Fi down, the frame continues from the cached preview; an empty album reports "Album jest pusty." (gateway reachable) or "Brak połączenia z gateway i pusty cache." (offline).
+
+This scenario has **not been executed** on a device in this session; only JVM, gateway and API 17 build verification were performed.

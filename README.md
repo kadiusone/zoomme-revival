@@ -19,12 +19,11 @@ The launcher interface currently uses Polish. This repository targets the ZM7WIF
 
 ## Slideshow order
 
-The frame offers a persistent slideshow ordering setting (shown under **Home Assistant → Opcje pokazu**) with Polish labels:
-
+The frame offers a persistent slideshow ordering setting with Polish labels:
 - **Sekwencyjnie** (sequential, default) — photos play in the stored/album order and keep refreshing as before.
 - **Losowy** (shuffle) — each pass is reshuffled without duplicates by stable photo ID. With two or more photos, the first photo of a new pass is never the same as the last photo of the previous pass.
 
-The setting is local only and is never sent to the gateway or included in remotely signed settings. After an update the default order remains sequential.
+The setting is available from the main **Ustawienia → Opcje pokazu** menu (also usable by local-only users without a gateway) and from the Home Assistant panel **Opcje pokazu**. The setting is local only and is never sent to the gateway or included in remotely signed settings. After an update the default order remains sequential.
 
 Shuffle works for local photos (DCIM/ZOOM.ME and Pictures/ZoomMe), for the gateway album, and offline from the cached preview files. Previous/Next scroll through the current pass and reuse its position; auto-advance uses the same forward step. Manual rewind may show a previously seen photo. While the list changes, the displayed photo is kept until the next step, deleted IDs are skipped and newly discovered IDs are appended to the end of the current pass. A successful refresh of an empty album is distinguished from a network/parse error, and playback continues from the available cache after losing Wi-Fi. Corrupted images are reported once and skipped without looping.
 
