@@ -146,6 +146,8 @@ def describe(data):
     settings = data.get('settings')
     release = data.get('release')
     if settings:
+        if 'revision' in settings:
+            print(f"Rewizja ustawień: {settings['revision']}")
         print(f"Harmonogram {'włączony' if settings['enabled'] else 'wyłączony'}, "
               f"{clock(settings['sleep'])}–{clock(settings['wake'])}")
         print(f"Kadrowanie {'całe zdjęcie' if settings['fit'] else 'wypełnij ekran'}")
@@ -228,7 +230,7 @@ def main():
         if args.gateway_signer:
             body = {'previous_revision': str(previous), 'settings': {key: payload[key] for key in DEFAULTS}}
             published = json.loads(gateway(args, 'gateway-settings', json.dumps(body).encode()))
-            payload = published['settings']
+            payload = {**published['settings'], 'revision': published['revision']}
         else:
             payload.update(purpose='zoomme-settings-v1', previous_revision=previous,
                            revision=max(time.time_ns() // 1000000, previous + 1))

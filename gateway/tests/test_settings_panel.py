@@ -1,9 +1,10 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 import fcntl
 import http.client
 from http.server import ThreadingHTTPServer
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -358,6 +359,25 @@ class PanelTest(unittest.TestCase):
             finally:
                 legacy.shutdown()
                 thread.join()
+
+    def test_cli_status_prints_the_current_settings_revision(self):
+        from importlib.util import module_from_spec, spec_from_file_location
+        spec = spec_from_file_location('manage_frame', GATEWAY.parent / 'tools/manage-frame.py')
+        cli = module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        status, published = self.save('0')
+        self.assertEqual(status, 200)
+        remote = cli.REMOTE.replace("Path('/etc/zoomme-gateway/management')", f'Path({str(self.root)!r})')
+
+        def local_gateway(args, operation, data=None):
+            self.assertEqual(operation, 'status')
+            return subprocess.check_output([sys.executable, '-c', remote, 'status'])
+
+        output = StringIO()
+        argv = ['manage-frame.py', '--host', 'test', '--ctid', '123', '--gateway-signer', 'status']
+        with patch.object(cli, 'gateway', local_gateway), patch.object(sys, 'argv', argv), redirect_stdout(output):
+            cli.main()
+        self.assertIn(f"Rewizja ustawień: {published['revision']}", output.getvalue().splitlines())
 
     def test_cli_and_panel_race_on_one_revision(self):
         from importlib.util import module_from_spec, spec_from_file_location
