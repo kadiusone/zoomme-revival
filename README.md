@@ -17,6 +17,17 @@ Zoom.me Revival turns the discontinued Zoom.me ZM7WIFI into a local photo frame.
 
 The launcher interface currently uses Polish. This repository targets the ZM7WIFI and Android API 17. The changes install as an Android app with a companion gateway. The original system and vendor launcher stay on the device.
 
+## Slideshow order
+
+The frame offers a persistent slideshow ordering setting (shown under **Home Assistant → Opcje pokazu**) with Polish labels:
+
+- **Sekwencyjnie** (sequential, default) — photos play in the stored/album order and keep refreshing as before.
+- **Losowy** (shuffle) — each pass is reshuffled without duplicates by stable photo ID. With two or more photos, the first photo of a new pass is never the same as the last photo of the previous pass.
+
+The setting is local only and is never sent to the gateway or included in remotely signed settings. After an update the default order remains sequential.
+
+Shuffle works for local photos (DCIM/ZOOM.ME and Pictures/ZoomMe), for the gateway album, and offline from the cached preview files. Previous/Next scroll through the current pass and reuse its position; auto-advance uses the same forward step. Manual rewind may show a previously seen photo. While the list changes, the displayed photo is kept until the next step, deleted IDs are skipped and newly discovered IDs are appended to the end of the current pass. A successful refresh of an empty album is distinguished from a network/parse error, and playback continues from the available cache after losing Wi-Fi. Corrupted images are reported once and skipped without looping.
+
 ## What was tested
 
 A ZM7WIFI ran the Immich slideshow, crop modes, sensor panel, scheduled screen sleep and wake, and a signed app update delivered over Wi-Fi. The slideshow also advanced after restarting the launcher with Wi-Fi disabled. A full power-loss startup remains unverified because the reference frame stayed running on its battery when its cables were disconnected.
@@ -25,4 +36,12 @@ Run the gateway tests with:
 
 ```sh
 python3 -m unittest discover -s gateway/tests -v
+```
+
+Run the deterministic slide-queue tests on a stock JDK (no Gradle, no dependency downloads):
+
+```sh
+javac app/launcher/src/main/java/io/kadius/zoomme/launcher/SlideQueue.java \
+      app/launcher/src/test/java/io/kadius/zoomme/launcher/SlideQueueTest.java -d /tmp/sq-classes
+java -cp /tmp/sq-classes io.kadius.zoomme.launcher.SlideQueueTest
 ```

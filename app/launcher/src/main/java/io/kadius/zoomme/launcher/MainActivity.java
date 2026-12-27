@@ -47,12 +47,14 @@ public final class MainActivity extends Activity {
     private static final int INSTALL_UPDATE = 1;
     private final Handler handler = new Handler();
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
-    private final ArrayList<File> photos = new ArrayList<File>();
+    private SlideQueue slideQueue;
     private boolean showingPhotos, active, loading, remoteMode;
     private GatewayClient gateway;
-    private final ArrayList<String> remoteIds=new ArrayList<String>();
     private long refreshedAt;
-    private int index, generation;
+    private int generation;
+    private static final String PREF_ORDER = "slideshow_order";
+    private static final String ORDER_SEQUENTIAL = "sequential";
+    private static final String ORDER_SHUFFLE = "shuffle";
     private ImageView image;
     private ImageView photoBackdrop;
     private TextView photoFitControl;
@@ -69,16 +71,46 @@ public final class MainActivity extends Activity {
     private Bitmap displayed;
     private Bitmap backdropBitmap;
     private TextView homeClock, homeDate;
-    private final Runnable tick = new Runnable() { public void run() { if (active && !showingPhotos) { refreshClock(); handler.postDelayed(this, 1000); } } };
-    private final Runnable advance = new Runnable() { public void run() { if (active && showingPhotos && itemCount()>0) showPhoto(index + 1); else if(active&&showingPhotos&&remoteMode) openRemote(); } };
+    private final Runnable tick = new Runnable() {
+        public void run() {
+            if (active && !showingPhotos) {
+                refreshClock();
+                handler.postDelayed(this, 1000);
+            }
+        }
+    };
+    private final Runnable advance = new Runnable() {
+        public void run() {
+            if (!active || !showingPhotos || loading) {
+                return;
+            }
+            if (remoteMode && android.os.SystemClock.elapsedRealtime() - refreshedAt > 60000) {
+                loadRemote(generation);
+                return;
+            }
+            String id = slideQueue == null ? null : slideQueue.next();
+            if (id == null) {
+                if (remoteMode) {
+                    openRemote();
+                }
+            } else {
+                showCurrent();
+            }
+        }
+    };
     private final Runnable returnToSlideshow = new Runnable() {
-        public void run() { closeHomePanel(false); }
+        public void run() {
+            closeHomePanel(false);
+        }
     };
     private final Runnable syncSettings = new Runnable() {
-        public void run() { fetchRemoteSettings(); }
+        public void run() {
+            fetchRemoteSettings();
+        }
     };
 
-    @Override public void onCreate(Bundle b) {
+    @Override
+    public void onCreate(Bundle b) {
         super.onCreate(b);
         clearInstalledUpdate();
         ScreenSchedule.arm(this);
@@ -101,19 +133,68 @@ public final class MainActivity extends Activity {
         }
         applyScreenSchedule();
     }
-    @Override protected void onNewIntent(Intent intent) {
+
+    @Override
+    protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        if (ScreenSchedule.APPLY.equals(intent.getAction())) applyScreenSchedule();
+        if (ScreenSchedule.APPLY.equals(intent.getAction())) {
+            applyScreenSchedule();
+        }
     }
-    @Override protected void onResume() { super.onResume(); active = true; applyScreenSchedule(); if (homePanel != null) resetPanelIdle(); else if (showingPhotos && !loading) scheduleAdvance(); else if (!showingPhotos) startClock(); handler.post(syncSettings); }
-    @Override protected void onPause() { super.onPause(); active = false; handler.removeCallbacks(advance); handler.removeCallbacks(tick); handler.removeCallbacks(returnToSlideshow); handler.removeCallbacks(syncSettings); }
-    @Override protected void onDestroy() { generation++; handler.removeCallbacksAndMessages(null); worker.shutdownNow(); releasePhoto(); super.onDestroy(); }
-    @Override public void onBackPressed() { if (homePanel != null) closeHomePanel(false); else if (showingPhotos) showHome(); }
-    @Override public boolean dispatchTouchEvent(MotionEvent event) {
-        if (homePanel != null && event.getActionMasked() == MotionEvent.ACTION_DOWN) resetPanelIdle();
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        active = true;
+        applyScreenSchedule();
+        if (homePanel != null) {
+            resetPanelIdle();
+        } else if (showingPhotos && !loading) {
+            scheduleAdvance();
+        } else if (!showingPhotos) {
+            startClock();
+        }
+        handler.post(syncSettings);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        active = false;
+        handler.removeCallbacks(advance);
+        handler.removeCallbacks(tick);
+        handler.removeCallbacks(returnToSlideshow);
+        handler.removeCallbacks(syncSettings);
+    }
+
+    @Override
+    protected void onDestroy() {
+        generation++;
+        handler.removeCallbacksAndMessages(null);
+        worker.shutdownNow();
+        releasePhoto();
+        super.onDestroy();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (homePanel != null) {
+            closeHomePanel(false);
+        } else if (showingPhotos) {
+            showHome();
+        }
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        if (homePanel != null && event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            resetPanelIdle();
+        }
         return super.dispatchTouchEvent(event);
     }
-    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == INSTALL_UPDATE) {
             RemoteManagement.clearPackage(this);
@@ -128,88 +209,215 @@ public final class MainActivity extends Activity {
                 RemoteManagement.clearPackage(this);
                 prefs().edit().remove("pending_update_version").apply();
             }
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+        }
     }
-    private int dp(float v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+
+    private int dp(float v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
     private GradientDrawable shape(int color, int edge, int radius) {
-        GradientDrawable d = new GradientDrawable(); d.setColor(color); d.setCornerRadius(dp(radius));
-        if (edge != 0) d.setStroke(dp(1), edge); return d;
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(color);
+        d.setCornerRadius(dp(radius));
+        if (edge != 0) {
+            d.setStroke(dp(1), edge);
+        }
+        return d;
     }
+
     private TextView text(String value, int size, int color, boolean bold) {
-        TextView t = new TextView(this); t.setText(value); t.setTextSize(size); t.setTextColor(color);
-        t.setTypeface(Typeface.create("sans-serif", bold ? Typeface.BOLD : Typeface.NORMAL)); return t;
+        TextView t = new TextView(this);
+        t.setText(value);
+        t.setTextSize(size);
+        t.setTextColor(color);
+        t.setTypeface(Typeface.create("sans-serif", bold ? Typeface.BOLD : Typeface.NORMAL));
+        return t;
     }
-    private LinearLayout vertical() { LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.VERTICAL); return l; }
-    private LinearLayout horizontal() { LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.HORIZONTAL); l.setGravity(Gravity.CENTER_VERTICAL); return l; }
-    private void spacer(LinearLayout l, int h) { l.addView(new View(this), new LinearLayout.LayoutParams(1, dp(h))); }
+
+    private LinearLayout vertical() {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.VERTICAL);
+        return l;
+    }
+
+    private LinearLayout horizontal() {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.HORIZONTAL);
+        l.setGravity(Gravity.CENTER_VERTICAL);
+        return l;
+    }
+
+    private void spacer(LinearLayout l, int h) {
+        l.addView(new View(this), new LinearLayout.LayoutParams(1, dp(h)));
+    }
+
     private void action(LinearLayout parent, String title, String subtitle, final Runnable task, boolean primary) {
-        LinearLayout tile = vertical(); tile.setGravity(Gravity.CENTER_VERTICAL); tile.setPadding(dp(20),dp(10),dp(20),dp(10));
+        LinearLayout tile = vertical();
+        tile.setGravity(Gravity.CENTER_VERTICAL);
+        tile.setPadding(dp(20), dp(10), dp(20), dp(10));
         tile.setBackgroundDrawable(shape(primary ? Color.rgb(35, 67, 59) : PANEL, primary ? Color.rgb(73, 125, 108) : EDGE, 14));
-        TextView main = text(title, 23, primary ? MINT : TEXT, true); tile.addView(main);
-        TextView desc = text(subtitle, 15, MUTED, false); tile.addView(desc);
-        tile.setClickable(true); tile.setFocusable(true); tile.setContentDescription(title);
-        tile.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { task.run(); } });
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(78)); lp.bottomMargin=dp(8); parent.addView(tile, lp);
+        TextView main = text(title, 23, primary ? MINT : TEXT, true);
+        tile.addView(main);
+        TextView desc = text(subtitle, 15, MUTED, false);
+        tile.addView(desc);
+        tile.setClickable(true);
+        tile.setFocusable(true);
+        tile.setContentDescription(title);
+        tile.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                task.run();
+            }
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(78));
+        lp.bottomMargin = dp(8);
+        parent.addView(tile, lp);
     }
+
     private void showHome() {
-        showingPhotos=false; generation++; loading=false; handler.removeCallbacks(advance); releasePhoto();
+        showingPhotos = false;
+        generation++;
+        loading = false;
+        handler.removeCallbacks(advance);
+        releasePhoto();
         getWindow().getDecorView().setSystemUiVisibility(0);
-        LinearLayout root=vertical(); root.setPadding(dp(40),dp(30),dp(40),dp(28)); root.setBackgroundColor(BG);
-        LinearLayout header=horizontal();
-        header.addView(text("ZOOM.ME REVIVAL", 20, MINT, true),new LinearLayout.LayoutParams(0,-2,1));
-        TextView local=text("TRYB LOKALNY", 14, MUTED, true); header.addView(local); root.addView(header);
-        spacer(root,24);
-        LinearLayout body=horizontal(); body.setGravity(Gravity.CENTER_VERTICAL);
-        root.addView(body,new LinearLayout.LayoutParams(-1,0,1));
-        LinearLayout left=vertical(); left.setGravity(Gravity.CENTER_VERTICAL); left.setPadding(0,0,dp(22),0);
-        body.addView(left,new LinearLayout.LayoutParams(0,-1,1.08f));
-        homeClock=text("--:--",106,TEXT,false); homeClock.setTypeface(Typeface.create("sans-serif-light",0)); homeClock.setIncludeFontPadding(false); left.addView(homeClock);
-        homeDate=text("",25,MUTED,false); left.addView(homeDate);
-        LinearLayout right=vertical(); right.setGravity(Gravity.CENTER_VERTICAL); body.addView(right,new LinearLayout.LayoutParams(0,-1,1f));
-        action(right,"Zdjęcia","Pokaz zdjęć zapisanych w ramce",new Runnable(){ public void run(){openPhotos();}},true);
-        action(right,"Immich","Album sieciowy i tryb offline",new Runnable(){public void run(){remoteMenu();}},false);
-        action(right,"Ustawienia","Harmonogram ekranu, Wi-Fi i Android",new Runnable(){public void run(){showSettings();}},false);
-        action(right,"Oryginalny Zoom.me","Uruchom fabryczny interfejs",new Runnable(){public void run(){Intent i=new Intent();i.setComponent(new ComponentName("me.zoom.receiver","me.zoom.receiver.activities.LauncherActivity"));launch(i);}},false);
-        LinearLayout foot=horizontal(); foot.addView(text("ZM7WIFI  •  Android 4.2.2",14,MUTED,false),new LinearLayout.LayoutParams(0,-2,1)); foot.addView(text(versionLabel(),14,MUTED,false)); root.addView(foot);
-        setContentView(root); startClock();
+        LinearLayout root = vertical();
+        root.setPadding(dp(40), dp(30), dp(40), dp(28));
+        root.setBackgroundColor(BG);
+        LinearLayout header = horizontal();
+        header.addView(text("ZOOM.ME REVIVAL", 20, MINT, true), new LinearLayout.LayoutParams(0, -2, 1));
+        TextView local = text("TRYB LOKALNY", 14, MUTED, true);
+        header.addView(local);
+        root.addView(header);
+        spacer(root, 24);
+        LinearLayout body = horizontal();
+        body.setGravity(Gravity.CENTER_VERTICAL);
+        root.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
+        LinearLayout left = vertical();
+        left.setGravity(Gravity.CENTER_VERTICAL);
+        left.setPadding(0, 0, dp(22), 0);
+        body.addView(left, new LinearLayout.LayoutParams(0, -1, 1.08f));
+        homeClock = text("--:--", 106, TEXT, false);
+        homeClock.setTypeface(Typeface.create("sans-serif-light", 0));
+        homeClock.setIncludeFontPadding(false);
+        left.addView(homeClock);
+        homeDate = text("", 25, MUTED, false);
+        left.addView(homeDate);
+        LinearLayout right = vertical();
+        right.setGravity(Gravity.CENTER_VERTICAL);
+        body.addView(right, new LinearLayout.LayoutParams(0, -1, 1f));
+        action(right, "Zdjęcia", "Pokaz zdjęć zapisanych w ramce", new Runnable() {
+            public void run() {
+                openPhotos();
+            }
+        }, true);
+        action(right, "Immich", "Album sieciowy i tryb offline", new Runnable() {
+            public void run() {
+                remoteMenu();
+            }
+        }, false);
+        action(right, "Ustawienia", "Harmonogram ekranu, Wi-Fi i Android", new Runnable() {
+            public void run() {
+                showSettings();
+            }
+        }, false);
+        action(right, "Oryginalny Zoom.me", "Uruchom fabryczny interfejs", new Runnable() {
+            public void run() {
+                Intent i = new Intent();
+                i.setComponent(new ComponentName("me.zoom.receiver", "me.zoom.receiver.activities.LauncherActivity"));
+                launch(i);
+            }
+        }, false);
+        LinearLayout foot = horizontal();
+        foot.addView(text("ZM7WIFI  •  Android 4.2.2", 14, MUTED, false), new LinearLayout.LayoutParams(0, -2, 1));
+        foot.addView(text(versionLabel(), 14, MUTED, false));
+        root.addView(foot);
+        setContentView(root);
+        startClock();
     }
-    private void startClock(){handler.removeCallbacks(tick);refreshClock();if(active&&!nightMode&&!showingPhotos)handler.postDelayed(tick,1000);}
-    private void refreshClock(){if(homeClock==null||homeDate==null)return;Date now=new Date();if(now.getTime()<1577836800000L){homeClock.setText("--:--");homeDate.setText("Zegar niesynchronizowany");return;}Locale pl=new Locale("pl","PL");homeClock.setText(new SimpleDateFormat("HH:mm",pl).format(now));homeDate.setText(new SimpleDateFormat("EEEE, d MMMM",pl).format(now));}
-    private void launch(Intent i) { try { startActivity(i); } catch (Exception e) { Toast.makeText(this,"Nie można uruchomić aplikacji",Toast.LENGTH_SHORT).show(); } }
+
+    private void startClock() {
+        handler.removeCallbacks(tick);
+        refreshClock();
+        if (active && !nightMode && !showingPhotos) {
+            handler.postDelayed(tick, 1000);
+        }
+    }
+
+    private void refreshClock() {
+        if (homeClock == null || homeDate == null) {
+            return;
+        }
+        Date now = new Date();
+        if (now.getTime() < 1577836800000L) {
+            homeClock.setText("--:--");
+            homeDate.setText("Zegar niesynchronizowany");
+            return;
+        }
+        Locale pl = new Locale("pl", "PL");
+        homeClock.setText(new SimpleDateFormat("HH:mm", pl).format(now));
+        homeDate.setText(new SimpleDateFormat("EEEE, d MMMM", pl).format(now));
+    }
+
+    private void launch(Intent i) {
+        try {
+            startActivity(i);
+        } catch (Exception e) {
+            Toast.makeText(this, "Nie można uruchomić aplikacji", Toast.LENGTH_SHORT).show();
+        }
+    }
 
     private void showSettings() {
         new AlertDialog.Builder(this).setTitle("Ustawienia")
-            .setItems(new String[] {"Harmonogram ekranu", "Aktualizacje", "Ustawienia Androida"}, new DialogInterface.OnClickListener() {
+            .setItems(new String[]{"Harmonogram ekranu", "Aktualizacje", "Ustawienia Androida"}, new DialogInterface.OnClickListener() {
                 public void onClick(DialogInterface dialog, int item) {
-                    if (item == 0) showScreenSchedule();
-                    else if (item == 1) showUpdates();
-                    else launch(new Intent(Settings.ACTION_SETTINGS));
+                    if (item == 0) {
+                        showScreenSchedule();
+                    } else if (item == 1) {
+                        showUpdates();
+                    } else {
+                        launch(new Intent(Settings.ACTION_SETTINGS));
+                    }
                 }
             }).show();
     }
 
     private String versionLabel() {
-        try { return "v" + getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
-        catch (Exception e) { return ""; }
+        try {
+            return "v" + getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     private void fetchRemoteSettings() {
         handler.removeCallbacks(syncSettings);
-        if (!active) return;
+        if (!active) {
+            return;
+        }
         handler.postDelayed(syncSettings, 30000);
-        if (checkingRemote || gateway == null) return;
+        if (checkingRemote || gateway == null) {
+            return;
+        }
         checkingRemote = true;
         final GatewayClient client = gateway;
         worker.execute(new Runnable() {
             public void run() {
                 JSONObject result = null;
-                try { result = RemoteManagement.settings(client); } catch (Exception ignored) {}
+                try {
+                    result = RemoteManagement.settings(client);
+                } catch (Exception ignored) {
+                }
                 final JSONObject settings = result;
                 handler.post(new Runnable() {
                     public void run() {
                         checkingRemote = false;
                         if (settings != null && gateway == client && !isFinishing()) {
-                            try { applyRemoteSettings(settings); } catch (Exception ignored) {}
+                            try {
+                                applyRemoteSettings(settings);
+                            } catch (Exception ignored) {
+                            }
                         }
                     }
                 });
@@ -219,18 +427,26 @@ public final class MainActivity extends Activity {
 
     private void applyRemoteSettings(JSONObject data) throws Exception {
         long revision = data.getLong("revision");
-        if (revision <= prefs().getLong("remote_revision", 0)) return;
+        if (revision <= prefs().getLong("remote_revision", 0)) {
+            return;
+        }
         int sleep = settingValue(data, "sleep", 0, 1439);
         int wake = settingValue(data, "wake", 0, 1439);
         int slides = settingValue(data, "slides", 5, 120);
         int panel = settingValue(data, "panel", 10, 300);
         boolean enabled = data.getBoolean("enabled");
         boolean fit = data.getBoolean("fit");
-        if (enabled && sleep == wake) return;
+        if (enabled && sleep == wake) {
+            return;
+        }
         if (!ScreenSchedule.settings(this).edit().putBoolean("enabled", enabled)
-                .putInt("start", sleep).putInt("end", wake).commit()) return;
+                .putInt("start", sleep).putInt("end", wake).commit()) {
+            return;
+        }
         if (!prefs().edit().putBoolean("fit_remote_photo", fit).putInt("slide_seconds", slides)
-                .putInt("panel_idle_seconds", panel).putLong("remote_revision", revision).commit()) return;
+                .putInt("panel_idle_seconds", panel).putLong("remote_revision", revision).commit()) {
+            return;
+        }
 
         if (showingPhotos && remoteMode && fitRemotePhoto != fit) {
             fitRemotePhoto = fit;
@@ -240,13 +456,18 @@ public final class MainActivity extends Activity {
         }
         ScreenSchedule.arm(this);
         applyScreenSchedule();
-        if (homePanel != null) resetPanelIdle();
-        else if (!loading) scheduleAdvance();
+        if (homePanel != null) {
+            resetPanelIdle();
+        } else if (!loading) {
+            scheduleAdvance();
+        }
     }
 
     private int settingValue(JSONObject data, String name, int min, int max) throws Exception {
         int value = data.getInt(name);
-        if (value < min || value > max) throw new IllegalArgumentException(name);
+        if (value < min || value > max) {
+            throw new IllegalArgumentException(name);
+        }
         return value;
     }
 
@@ -265,7 +486,9 @@ public final class MainActivity extends Activity {
         dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
             public void onDismiss(DialogInterface ignored) {
                 updateDialogOpen = false;
-                if (homePanel != null) resetPanelIdle();
+                if (homePanel != null) {
+                    resetPanelIdle();
+                }
             }
         });
         dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -292,13 +515,19 @@ public final class MainActivity extends Activity {
                 final String status = message;
                 handler.post(new Runnable() {
                     public void run() {
-                        if (!dialog.isShowing() || isFinishing()) return;
+                        if (!dialog.isShowing() || isFinishing()) {
+                            return;
+                        }
                         dialog.setMessage(status);
-                        if (release == null) return;
+                        if (release == null) {
+                            return;
+                        }
                         View button = dialog.getButton(DialogInterface.BUTTON_POSITIVE);
                         button.setVisibility(View.VISIBLE);
                         button.setOnClickListener(new View.OnClickListener() {
-                            public void onClick(View view) { downloadUpdate(dialog, client, release); }
+                            public void onClick(View view) {
+                                downloadUpdate(dialog, client, release);
+                            }
                         });
                     }
                 });
@@ -312,12 +541,16 @@ public final class MainActivity extends Activity {
         worker.execute(new Runnable() {
             public void run() {
                 File downloaded = null;
-                try { downloaded = RemoteManagement.download(MainActivity.this, client, release); }
-                catch (Exception ignored) {}
+                try {
+                    downloaded = RemoteManagement.download(MainActivity.this, client, release);
+                } catch (Exception ignored) {
+                }
                 final File apk = downloaded;
                 handler.post(new Runnable() {
                     public void run() {
-                        if (!dialog.isShowing() || isFinishing()) return;
+                        if (!dialog.isShowing() || isFinishing()) {
+                            return;
+                        }
                         if (apk == null) {
                             dialog.setMessage("Aktualizacja nie przeszła weryfikacji lub pobieranie się nie udało.");
                             dialog.getButton(DialogInterface.BUTTON_POSITIVE).setEnabled(true);
@@ -344,11 +577,16 @@ public final class MainActivity extends Activity {
         scheduleDialogOpen = true;
         handler.removeCallbacks(returnToSlideshow);
         new ScreenScheduleDialog(this).show(new Runnable() {
-            public void run() { ScreenSchedule.arm(MainActivity.this); applyScreenSchedule(); }
+            public void run() {
+                ScreenSchedule.arm(MainActivity.this);
+                applyScreenSchedule();
+            }
         }, new Runnable() {
             public void run() {
                 scheduleDialogOpen = false;
-                if (homePanel != null) resetPanelIdle();
+                if (homePanel != null) {
+                    resetPanelIdle();
+                }
             }
         });
     }
@@ -360,18 +598,33 @@ public final class MainActivity extends Activity {
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             handler.removeCallbacks(advance);
             handler.removeCallbacks(tick);
-            if (homePanel != null && !scheduleDialogOpen) closeHomePanel(false);
+            if (homePanel != null && !scheduleDialogOpen) {
+                closeHomePanel(false);
+            }
         } else {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-            if (wasNight && !prefs().getString("endpoint", "").isEmpty()) openRemote();
+            if (wasNight && !prefs().getString("endpoint", "").isEmpty()) {
+                openRemote();
+            }
         }
     }
-    private void openPhotos() { openPhotoView(false); }
+
+    private void openPhotos() {
+        openPhotoView(false);
+    }
+
     private void openPhotoView(boolean remote) {
-        remoteMode=remote; remoteIds.clear(); showingPhotos=true; handler.removeCallbacks(tick); photos.clear(); index=0; final int token=++generation; loading=true;
+        remoteMode = remote;
+        showingPhotos = true;
+        handler.removeCallbacks(tick);
         releasePhoto();
+        slideQueue = new SlideQueue(android.os.SystemClock.elapsedRealtime());
+        loadOrder();
+        final int token = ++generation;
+        loading = true;
         fitRemotePhoto = remote && prefs().getBoolean("fit_remote_photo", false);
-        FrameLayout root=new FrameLayout(this); root.setBackgroundColor(Color.BLACK);
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.BLACK);
         photoRoot = root;
         photoBackdrop = null;
         if (remote) {
@@ -382,13 +635,40 @@ public final class MainActivity extends Activity {
             photoBackdrop.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             root.addView(photoBackdrop, new FrameLayout.LayoutParams(-1, -1));
         }
-        image=new ImageView(this);
+        image = new ImageView(this);
         image.setScaleType(remote && !fitRemotePhoto ? ImageView.ScaleType.CENTER_CROP : ImageView.ScaleType.FIT_CENTER);
-        root.addView(image,new FrameLayout.LayoutParams(-1,-1));
-        photoStatus=text("Wczytywanie zdjęć…",22,TEXT,false); photoStatus.setGravity(Gravity.CENTER); root.addView(photoStatus,new FrameLayout.LayoutParams(-1,-1));
-        photoControls=horizontal(); photoControls.setPadding(dp(16),dp(10),dp(16),dp(10)); photoControls.setBackgroundColor(0xB010171C);
-        FrameLayout.LayoutParams cp=new FrameLayout.LayoutParams(-1,dp(64),Gravity.TOP); root.addView(photoControls,cp);
-        control("‹  Menu", new Runnable(){public void run(){showHome();}}); control("Poprzednie",new Runnable(){public void run(){showPhoto(index-1);}}); control("Następne  ›",new Runnable(){public void run(){showPhoto(index+1);}});
+        root.addView(image, new FrameLayout.LayoutParams(-1, -1));
+        photoStatus = text("Wczytywanie zdjęć…", 22, TEXT, false);
+        photoStatus.setGravity(Gravity.CENTER);
+        root.addView(photoStatus, new FrameLayout.LayoutParams(-1, -1));
+        photoControls = horizontal();
+        photoControls.setPadding(dp(16), dp(10), dp(16), dp(10));
+        photoControls.setBackgroundColor(0xB010171C);
+        FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(-1, dp(64), Gravity.TOP);
+        root.addView(photoControls, cp);
+        control("‹  Menu", new Runnable() {
+            public void run() {
+                showHome();
+            }
+        });
+        control("Poprzednie", new Runnable() {
+            public void run() {
+                if (slideQueue != null) {
+                    slideQueue.previous();
+                    showCurrent();
+                }
+            }
+        });
+        control("Następne  ›", new Runnable() {
+            public void run() {
+                if (slideQueue != null) {
+                    String id = slideQueue.next();
+                    if (id != null) {
+                        showCurrent();
+                    }
+                }
+            }
+        });
         if (remote) {
             photoFitControl = control(photoFitAction(), new Runnable() {
                 public void run() {
@@ -402,26 +682,66 @@ public final class MainActivity extends Activity {
         }
         image.setOnClickListener(new View.OnClickListener() {
             public void onClick(View view) {
-                if (remoteMode) openHomePanel();
-                else setPhotoControlsVisible(photoControls.getVisibility() != View.VISIBLE);
+                if (remoteMode) {
+                    openHomePanel();
+                } else {
+                    setPhotoControlsVisible(photoControls.getVisibility() != View.VISIBLE);
+                }
             }
         });
         setContentView(root);
         setPhotoControlsVisible(!remote);
-        if(remote){loadRemote(token);return;}
-        worker.execute(new Runnable(){public void run(){final ArrayList<File> found=new ArrayList<File>(); File base=Environment.getExternalStorageDirectory(); collect(new File(base,"DCIM/ZOOM.ME"),found); collect(new File(base,"Pictures/ZoomMe"),found); Collections.sort(found); handler.post(new Runnable(){public void run(){if(token!=generation||!showingPhotos)return; photos.addAll(found);loading=false; if(photos.isEmpty()){photoStatus.setText("Brak zdjęć w DCIM/ZOOM.ME lub Pictures/ZoomMe");}else{showPhoto(0);}}});}});
+        if (remote) {
+            loadRemote(token);
+            return;
+        }
+        worker.execute(new Runnable() {
+            public void run() {
+                final ArrayList<File> found = new ArrayList<File>();
+                File base = Environment.getExternalStorageDirectory();
+                collect(new File(base, "DCIM/ZOOM.ME"), found);
+                collect(new File(base, "Pictures/ZoomMe"), found);
+                Collections.sort(found);
+                final ArrayList<String> paths = new ArrayList<String>();
+                for (int i = 0; i < found.size(); i++) {
+                    paths.add(found.get(i).getAbsolutePath());
+                }
+                handler.post(new Runnable() {
+                    public void run() {
+                        if (token != generation || !showingPhotos || remoteMode) {
+                            return;
+                        }
+                        loading = false;
+                        slideQueue.replaceItems(paths, false);
+                        if (slideQueue.isEmpty()) {
+                            photoStatus.setText("Brak zdjęć w DCIM/ZOOM.ME lub Pictures/ZoomMe");
+                            photoStatus.setVisibility(View.VISIBLE);
+                            scheduleAdvance();
+                        } else {
+                            photoStatus.setVisibility(View.GONE);
+                            showCurrent();
+                        }
+                    }
+                });
+            }
+        });
     }
+
     private void setPhotoControlsVisible(boolean visible) {
         photoControls.setVisibility(visible ? View.VISIBLE : View.GONE);
         if (remoteMode) {
             int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
-            if (!visible) flags |= View.SYSTEM_UI_FLAG_HIDE_NAVIGATION;
+            if (!visible) {
+                flags |= View.SYSTEM_UI_FLAG_HIDE_NAVIGATION;
+            }
             getWindow().getDecorView().setSystemUiVisibility(flags);
         }
     }
 
     private void openHomePanel() {
-        if (homePanel != null) return;
+        if (homePanel != null) {
+            return;
+        }
         handler.removeCallbacks(advance);
         final LinearLayout panel = vertical();
         homePanel = panel;
@@ -432,16 +752,24 @@ public final class MainActivity extends Activity {
         LinearLayout header = horizontal();
         header.addView(text("Home Assistant", 30, TEXT, true), new LinearLayout.LayoutParams(0, -2, 1));
         panelButton(header, "Harmonogram", new Runnable() {
-            public void run() { showScreenSchedule(); }
+            public void run() {
+                showScreenSchedule();
+            }
         });
         panelButton(header, "Aktualizacje", new Runnable() {
-            public void run() { showUpdates(); }
+            public void run() {
+                showUpdates();
+            }
         });
         panelButton(header, "Opcje pokazu", new Runnable() {
-            public void run() { closeHomePanel(true); }
+            public void run() {
+                showSlideshowOptions();
+            }
         });
         panelButton(header, "Wróć do zdjęć", new Runnable() {
-            public void run() { closeHomePanel(false); }
+            public void run() {
+                closeHomePanel(false);
+            }
         });
         panel.addView(header, new LinearLayout.LayoutParams(-1, dp(52)));
         final LinearLayout cards = vertical();
@@ -459,11 +787,17 @@ public final class MainActivity extends Activity {
         worker.execute(new Runnable() {
             public void run() {
                 JSONArray response;
-                try { response = client.homePanel(); } catch (Exception e) { response = null; }
+                try {
+                    response = client.homePanel();
+                } catch (Exception e) {
+                    response = null;
+                }
                 final JSONArray rooms = response;
                 handler.post(new Runnable() {
                     public void run() {
-                        if (homePanel != panel) return;
+                        if (homePanel != panel) {
+                            return;
+                        }
                         if (rooms == null || rooms.length() == 0) {
                             status.setText("Dane z Home Assistant są chwilowo niedostępne.");
                         } else {
@@ -480,7 +814,9 @@ public final class MainActivity extends Activity {
         button.setGravity(Gravity.CENTER);
         button.setBackgroundDrawable(shape(PANEL, EDGE, 10));
         button.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View view) { task.run(); }
+            public void onClick(View view) {
+                task.run();
+            }
         });
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(160), dp(44));
         params.leftMargin = dp(10);
@@ -496,7 +832,9 @@ public final class MainActivity extends Activity {
             cards.addView(row, rowParams);
             for (int j = i; j < Math.min(i + 2, rooms.length()); j++) {
                 JSONObject room = rooms.optJSONObject(j);
-                if (room == null) continue;
+                if (room == null) {
+                    continue;
+                }
                 LinearLayout card = vertical();
                 card.setGravity(Gravity.CENTER_VERTICAL);
                 card.setPadding(dp(22), dp(8), dp(22), dp(8));
@@ -505,7 +843,9 @@ public final class MainActivity extends Activity {
                 card.addView(text(panelValue(room, "temperature", "%.1f °C"), 36, MINT, true));
                 card.addView(text(panelValue(room, "humidity", "Wilgotność %.0f%%"), 17, MUTED, false));
                 LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -1, 1);
-                if (j > i) params.leftMargin = dp(12);
+                if (j > i) {
+                    params.leftMargin = dp(12);
+                }
                 row.addView(card, params);
             }
         }
@@ -524,12 +864,16 @@ public final class MainActivity extends Activity {
     }
 
     private void closeHomePanel(boolean showControls) {
-        if (homePanel == null) return;
+        if (homePanel == null) {
+            return;
+        }
         handler.removeCallbacks(returnToSlideshow);
         photoRoot.removeView(homePanel);
         homePanel = null;
         setPhotoControlsVisible(showControls);
-        if (!loading) scheduleAdvance();
+        if (!loading) {
+            scheduleAdvance();
+        }
     }
 
     private String photoFitAction() {
@@ -538,7 +882,9 @@ public final class MainActivity extends Activity {
 
     private void updatePhotoBackdrop() {
         clearPhotoBackdrop();
-        if (!fitRemotePhoto || displayed == null) return;
+        if (!fitRemotePhoto || displayed == null) {
+            return;
+        }
 
         int width = displayed.getWidth();
         int height = displayed.getHeight();
@@ -556,26 +902,330 @@ public final class MainActivity extends Activity {
             photoBackdrop.setImageDrawable(null);
             photoBackdrop.setVisibility(View.GONE);
         }
-        if (backdropBitmap != null && backdropBitmap != displayed) backdropBitmap.recycle();
+        if (backdropBitmap != null && backdropBitmap != displayed) {
+            backdropBitmap.recycle();
+        }
         backdropBitmap = null;
     }
 
-    private SharedPreferences prefs(){return getSharedPreferences("immich",MODE_PRIVATE);}
-    private int itemCount(){return remoteMode?remoteIds.size():photos.size();}
-    private void remoteMenu(){if(prefs().getString("endpoint","").isEmpty()){configureRemote();return;}new AlertDialog.Builder(this).setTitle("Immich").setItems(new String[]{"Otwórz album","Konfiguruj połączenie"},new DialogInterface.OnClickListener(){public void onClick(DialogInterface d,int which){if(which==0)openRemote();else configureRemote();}}).setNegativeButton("Anuluj",null).show();}
-    private void configureRemote(){LinearLayout box=vertical();box.setPadding(dp(20),dp(10),dp(20),dp(10));box.addView(text("Adres lokalnego gateway (nie Immich)",17,TEXT,false));final EditText endpoint=new EditText(this);endpoint.setSingleLine(true);endpoint.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);endpoint.setHint("http://gateway.lan:8787");endpoint.setText(prefs().getString("endpoint",""));box.addView(endpoint);box.addView(text("Token ramki",17,TEXT,false));final EditText secret=new EditText(this);secret.setSingleLine(true);secret.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);secret.setText(prefs().getString("token",""));box.addView(secret);new AlertDialog.Builder(this).setTitle("Połączenie z albumem").setView(box).setPositiveButton("Zapisz",new DialogInterface.OnClickListener(){public void onClick(DialogInterface d,int w){try{String url=endpoint.getText().toString().trim();String key=secret.getText().toString().trim();new GatewayClient(url,key,getFilesDir());prefs().edit().putString("endpoint",url).putString("token",key).commit();openRemote();}catch(Exception e){Toast.makeText(MainActivity.this,"Sprawdź adres i token ramki",Toast.LENGTH_LONG).show();}}}).setNegativeButton("Anuluj",null).show();}
-    private void openRemote(){try{gateway=new GatewayClient(prefs().getString("endpoint",""),prefs().getString("token",""),getFilesDir());openPhotoView(true);}catch(Exception e){Toast.makeText(this,"Skonfiguruj połączenie z Immich",Toast.LENGTH_SHORT).show();showHome();}}
-    private void loadRemote(final int token){final GatewayClient client=gateway;worker.execute(new Runnable(){public void run(){ArrayList<String> items;try{items=client.refresh();}catch(Exception e){items=client.offline();}final ArrayList<String> found=items;handler.post(new Runnable(){public void run(){if(token!=generation||!showingPhotos||!remoteMode)return;remoteIds.clear();remoteIds.addAll(found);refreshedAt=android.os.SystemClock.elapsedRealtime();loading=false;if(remoteIds.isEmpty()){photoStatus.setText("Brak zdjęć lub połączenia z gateway. Ponawiam próbę…");scheduleAdvance();}else showPhoto(0);}});}});}
-    private void showRemotePhoto(final int requested){handler.removeCallbacks(advance);loading=true;final int token=++generation;final GatewayClient client=gateway;final ArrayList<String> previous=new ArrayList<String>(remoteIds);final boolean refresh=android.os.SystemClock.elapsedRealtime()-refreshedAt>60000;final String current=previous.get(index);worker.execute(new Runnable(){public void run(){ArrayList<String> next=previous;boolean updated=false;if(refresh){try{next=client.refresh();updated=true;}catch(Exception ignored){}}final ArrayList<String> ids=next;final boolean fresh=updated;int wanted=requested;if(fresh&&!ids.equals(previous)){int currentPosition=ids.indexOf(current);wanted=currentPosition>=0?currentPosition+(requested-index):0;}final int selected=ids.isEmpty()?0:(wanted%ids.size()+ids.size())%ids.size();Bitmap bmp=null;if(!ids.isEmpty())try{bmp=decode(client.photo(ids.get(selected)));}catch(Exception ignored){}final Bitmap result=bmp;handler.post(new Runnable(){public void run(){if(token!=generation||!showingPhotos||!remoteMode){if(result!=null)result.recycle();return;}remoteIds.clear();remoteIds.addAll(ids);index=selected;if(refresh)refreshedAt=android.os.SystemClock.elapsedRealtime();loading=false;if(result!=null){releasePhoto();displayed=result;image.setImageBitmap(result);updatePhotoBackdrop();photoStatus.setVisibility(View.GONE);}else if(ids.isEmpty()||displayed==null){releasePhoto();photoStatus.setText("Brak dostępnych zdjęć. Sprawdzę ponownie.");photoStatus.setVisibility(View.VISIBLE);}scheduleAdvance();}});}});}
+    private SharedPreferences prefs() {
+        return getSharedPreferences("immich", MODE_PRIVATE);
+    }
+
+    private int itemCount() {
+        return slideQueue == null ? 0 : slideQueue.size();
+    }
+
+    private void remoteMenu() {
+        if (prefs().getString("endpoint", "").isEmpty()) {
+            configureRemote();
+            return;
+        }
+        new AlertDialog.Builder(this).setTitle("Immich").setItems(new String[]{"Otwórz album", "Konfiguruj połączenie"},
+            new DialogInterface.OnClickListener() {
+                public void onClick(DialogInterface d, int which) {
+                    if (which == 0) {
+                        openRemote();
+                    } else {
+                        configureRemote();
+                    }
+                }
+            }).setNegativeButton("Anuluj", null).show();
+    }
+
+    private void configureRemote() {
+        LinearLayout box = vertical();
+        box.setPadding(dp(20), dp(10), dp(20), dp(10));
+        box.addView(text("Adres lokalnego gateway (nie Immich)", 17, TEXT, false));
+        final EditText endpoint = new EditText(this);
+        endpoint.setSingleLine(true);
+        endpoint.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        endpoint.setHint("http://gateway.lan:8787");
+        endpoint.setText(prefs().getString("endpoint", ""));
+        box.addView(endpoint);
+        box.addView(text("Token ramki", 17, TEXT, false));
+        final EditText secret = new EditText(this);
+        secret.setSingleLine(true);
+        secret.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        secret.setText(prefs().getString("token", ""));
+        box.addView(secret);
+        new AlertDialog.Builder(this).setTitle("Połączenie z albumem").setView(box)
+            .setPositiveButton("Zapisz", new DialogInterface.OnClickListener() {
+                public void onClick(DialogInterface d, int w) {
+                    try {
+                        String url = endpoint.getText().toString().trim();
+                        String key = secret.getText().toString().trim();
+                        new GatewayClient(url, key, getFilesDir());
+                        prefs().edit().putString("endpoint", url).putString("token", key).commit();
+                        openRemote();
+                    } catch (Exception e) {
+                        Toast.makeText(MainActivity.this, "Sprawdź adres i token ramki", Toast.LENGTH_LONG).show();
+                    }
+                }
+            }).setNegativeButton("Anuluj", null).show();
+    }
+
+    private void openRemote() {
+        try {
+            gateway = new GatewayClient(prefs().getString("endpoint", ""), prefs().getString("token", ""), getFilesDir());
+            openPhotoView(true);
+        } catch (Exception e) {
+            Toast.makeText(this, "Skonfiguruj połączenie z Immich", Toast.LENGTH_SHORT).show();
+            showHome();
+        }
+    }
+
+    private void loadRemote(final int token) {
+        final GatewayClient client = gateway;
+        worker.execute(new Runnable() {
+            public void run() {
+                ArrayList<String> items;
+                boolean refreshOk = false;
+                try {
+                    items = client.refresh();
+                    refreshOk = true;
+                } catch (Exception e) {
+                    items = client.offline();
+                    refreshOk = false;
+                }
+                final ArrayList<String> found = items;
+                final boolean ok = refreshOk;
+                handler.post(new Runnable() {
+                    public void run() {
+                        if (token != generation || !showingPhotos || !remoteMode) {
+                            return;
+                        }
+                        slideQueue.replaceItems(found, true);
+                        refreshedAt = android.os.SystemClock.elapsedRealtime();
+                        loading = false;
+                        if (slideQueue.isEmpty()) {
+                            if (ok) {
+                                photoStatus.setText("Album jest pusty.");
+                            } else {
+                                photoStatus.setText(found.isEmpty()
+                                        ? "Brak połączenia z gateway i pusty cache."
+                                        : "Odtwarzam z cache (brak połączenia z gateway).");
+                            }
+                            photoStatus.setVisibility(View.VISIBLE);
+                            scheduleAdvance();
+                        } else {
+                            photoStatus.setVisibility(View.GONE);
+                            showCurrent();
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private void showCurrent() {
+        if (!showingPhotos || slideQueue == null) {
+            return;
+        }
+        if (slideQueue.isEmpty()) {
+            releasePhoto();
+            photoStatus.setText(remoteMode ? "Brak zdjęć lub połączenia z gateway." : "Brak zdjęć.");
+            photoStatus.setVisibility(View.VISIBLE);
+            scheduleAdvance();
+            return;
+        }
+        String id = slideQueue.currentId();
+        if (id == null) {
+            releasePhoto();
+            photoStatus.setVisibility(View.VISIBLE);
+            scheduleAdvance();
+            return;
+        }
+        if (remoteMode) {
+            showRemotePhotoById(id);
+        } else {
+            showLocalPhotoById(id);
+        }
+    }
+
+    private void showLocalPhotoById(final String path) {
+        handler.removeCallbacks(advance);
+        final File f = new File(path);
+        final int token = ++generation;
+        loading = true;
+        worker.execute(new Runnable() {
+            public void run() {
+                final Bitmap b = decode(f);
+                handler.post(new Runnable() {
+                    public void run() {
+                        if (token != generation || !showingPhotos) {
+                            if (b != null) {
+                                b.recycle();
+                            }
+                            return;
+                        }
+                        loading = false;
+                        if (b != null) {
+                            releasePhoto();
+                            displayed = b;
+                            image.setImageBitmap(b);
+                            photoStatus.setVisibility(View.GONE);
+                        } else {
+                            releasePhoto();
+                            photoStatus.setText("Nie udało się odczytać zdjęcia");
+                            photoStatus.setVisibility(View.VISIBLE);
+                        }
+                        scheduleAdvance();
+                    }
+                });
+            }
+        });
+    }
+
+    private void showRemotePhotoById(final String id) {
+        handler.removeCallbacks(advance);
+        final int token = ++generation;
+        final GatewayClient client = gateway;
+        loading = true;
+        worker.execute(new Runnable() {
+            public void run() {
+                Bitmap bmp = null;
+                try {
+                    bmp = decode(client.photo(id));
+                } catch (Exception ignored) {
+                }
+                final Bitmap result = bmp;
+                handler.post(new Runnable() {
+                    public void run() {
+                        if (token != generation || !showingPhotos || !remoteMode) {
+                            if (result != null) {
+                                result.recycle();
+                            }
+                            return;
+                        }
+                        loading = false;
+                        if (result != null) {
+                            releasePhoto();
+                            displayed = result;
+                            image.setImageBitmap(result);
+                            updatePhotoBackdrop();
+                            photoStatus.setVisibility(View.GONE);
+                        } else {
+                            releasePhoto();
+                            photoStatus.setText("Nie udało się odczytać zdjęcia");
+                            photoStatus.setVisibility(View.VISIBLE);
+                        }
+                        scheduleAdvance();
+                    }
+                });
+            }
+        });
+    }
+
+    private void loadOrder() {
+        slideQueue.setMode(prefs().getString(PREF_ORDER, ORDER_SEQUENTIAL));
+    }
+
+    private void showSlideshowOptions() {
+        final String[] items = {"Sekwencyjnie", "Losowo"};
+        final int current = slideQueue.mode().equals(ORDER_SHUFFLE) ? 1 : 0;
+        new AlertDialog.Builder(this).setTitle("Opcje pokazu")
+            .setSingleChoiceItems(items, current, new DialogInterface.OnClickListener() {
+                public void onClick(DialogInterface dialog, int which) {
+                    dialog.dismiss();
+                    String order = (which == 1) ? ORDER_SHUFFLE : ORDER_SEQUENTIAL;
+                    prefs().edit().putString(PREF_ORDER, order).apply();
+                    slideQueue.setMode(order);
+                }
+            }).show();
+    }
+
     private TextView control(String label, final Runnable task) {
-        TextView t=text(label,19,TEXT,true);t.setGravity(Gravity.CENTER);t.setBackgroundDrawable(shape(PANEL,EDGE,8)); t.setOnClickListener(new View.OnClickListener(){public void onClick(View v){task.run();}}); LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-1,1);lp.leftMargin=dp(4);lp.rightMargin=dp(4);photoControls.addView(t,lp);
+        TextView t = text(label, 19, TEXT, true);
+        t.setGravity(Gravity.CENTER);
+        t.setBackgroundDrawable(shape(PANEL, EDGE, 8));
+        t.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                task.run();
+            }
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -1, 1);
+        lp.leftMargin = dp(4);
+        lp.rightMargin = dp(4);
+        photoControls.addView(t, lp);
         return t;
     }
-    private void collect(File dir,ArrayList<File> list){ File[] files=dir.listFiles();if(files==null)return;for(File f:files){String n=f.getName().toLowerCase(Locale.US);if(f.isFile()&&(n.endsWith(".jpg")||n.endsWith(".jpeg")||n.endsWith(".png")||n.endsWith(".webp")))list.add(f);}}
-    private Bitmap decode(File file){try{BitmapFactory.Options o=new BitmapFactory.Options();o.inJustDecodeBounds=true;BitmapFactory.decodeFile(file.getAbsolutePath(),o);int s=1;while(o.outWidth/s>1600||o.outHeight/s>1200)s*=2;o.inJustDecodeBounds=false;o.inSampleSize=s;o.inPreferredConfig=Bitmap.Config.RGB_565;Bitmap b=BitmapFactory.decodeFile(file.getAbsolutePath(),o);if(b==null)return null;int rotation=0;try{ExifInterface ex=new ExifInterface(file.getAbsolutePath());int r=ex.getAttributeInt(ExifInterface.TAG_ORIENTATION,1);if(r==6)rotation=90;else if(r==3)rotation=180;else if(r==8)rotation=270;}catch(Exception ignored){} if(rotation!=0){Matrix m=new Matrix();m.postRotate(rotation);Bitmap rotated=Bitmap.createBitmap(b,0,0,b.getWidth(),b.getHeight(),m,true);if(rotated!=b)b.recycle();b=rotated;}return b;}catch(Exception e){return null;}catch(OutOfMemoryError e){return null;}}
-    private void showPhoto(int requested){if(!showingPhotos||itemCount()==0||loading)return;if(remoteMode){showRemotePhoto(requested);return;}handler.removeCallbacks(advance);index=(requested%photos.size()+photos.size())%photos.size();final File f=photos.get(index);final int token=++generation;loading=true;
-        worker.execute(new Runnable(){public void run(){final Bitmap b=decode(f);handler.post(new Runnable(){public void run(){if(token!=generation||!showingPhotos){if(b!=null)b.recycle();return;}loading=false;if(b!=null){releasePhoto();displayed=b;image.setImageBitmap(b);photoStatus.setVisibility(View.GONE);}else{releasePhoto();photoStatus.setText("Nie udało się odczytać zdjęcia");photoStatus.setVisibility(View.VISIBLE);}scheduleAdvance();}});}});
+
+    private void collect(File dir, ArrayList<File> list) {
+        File[] files = dir.listFiles();
+        if (files == null) {
+            return;
+        }
+        for (File f : files) {
+            String n = f.getName().toLowerCase(Locale.US);
+            if (f.isFile() && (n.endsWith(".jpg") || n.endsWith(".jpeg") || n.endsWith(".png") || n.endsWith(".webp"))) {
+                list.add(f);
+            }
+        }
     }
-    private void scheduleAdvance(){handler.removeCallbacks(advance);if(active&&!nightMode&&showingPhotos&&homePanel==null&&(itemCount()>0||remoteMode))handler.postDelayed(advance,remoteMode ? 1000L*prefs().getInt("slide_seconds",20) : 20000);}
-    private void releasePhoto(){clearPhotoBackdrop();if(image!=null)image.setImageDrawable(null);if(displayed!=null){displayed.recycle();displayed=null;}}
+
+    private Bitmap decode(File file) {
+        try {
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(file.getAbsolutePath(), o);
+            int s = 1;
+            while (o.outWidth / s > 1600 || o.outHeight / s > 1200) {
+                s *= 2;
+            }
+            o.inJustDecodeBounds = false;
+            o.inSampleSize = s;
+            o.inPreferredConfig = Bitmap.Config.RGB_565;
+            Bitmap b = BitmapFactory.decodeFile(file.getAbsolutePath(), o);
+            if (b == null) {
+                return null;
+            }
+            int rotation = 0;
+            try {
+                ExifInterface ex = new ExifInterface(file.getAbsolutePath());
+                int r = ex.getAttributeInt(ExifInterface.TAG_ORIENTATION, 1);
+                if (r == 6) {
+                    rotation = 90;
+                } else if (r == 3) {
+                    rotation = 180;
+                } else if (r == 8) {
+                    rotation = 270;
+                }
+            } catch (Exception ignored) {
+            }
+            if (rotation != 0) {
+                Matrix m = new Matrix();
+                m.postRotate(rotation);
+                Bitmap rotated = Bitmap.createBitmap(b, 0, 0, b.getWidth(), b.getHeight(), m, true);
+                if (rotated != b) {
+                    b.recycle();
+                }
+                b = rotated;
+            }
+            return b;
+        } catch (Exception e) {
+            return null;
+        } catch (OutOfMemoryError e) {
+            return null;
+        }
+    }
+
+    private void scheduleAdvance() {
+        handler.removeCallbacks(advance);
+        if (active && !nightMode && showingPhotos && homePanel == null
+                && ((slideQueue != null && slideQueue.size() > 0) || remoteMode)) {
+            handler.postDelayed(advance, remoteMode ? 1000L * prefs().getInt("slide_seconds", 20) : 20000);
+        }
+    }
+
+    private void releasePhoto() {
+        clearPhotoBackdrop();
+        if (image != null) {
+            image.setImageDrawable(null);
+        }
+        if (displayed != null) {
+            displayed.recycle();
+            displayed = null;
+        }
+    }
 }

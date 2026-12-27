@@ -15,6 +15,13 @@ Enter your Immich URL and the exact album name or UUID, then paste the API key i
 
 The frame caches up to 60 previews or 64 MiB after viewing them. Offline playback uses those cached files. An album that has never been loaded needs a network connection.
 
+## Slideshow refresh, cache and offline
+
+- A refresh that returns an empty album is reported as **"Album jest pusty."** — this is a successful, distinct outcome from a network or parse error.
+- When the gateway is unreachable or the album cannot be parsed, the frame falls back to the photos available in the local cache and reports **"Odtwarzam z cache (brak połączenia z gateway)."** If there is no cache either, it reports **"Brak połączenia z gateway i pusty cache."**
+- The gateway API, the management protocol and ZM-02/ZM-03 are unchanged; no field was added to the remotely signed settings. The ordering preference is local only.
+- Corrupted images are reported once and skipped without looping; auto-advance moves to the next photo.
+
 ## Proxmox
 
 The helper script installs the gateway in a dedicated Debian 12 or 13 LXC. Copy this repository to the Proxmox host and run `bash deploy/proxmox-create.sh` as root. Select the local Debian template, container storage and LAN bridge. The script creates an unprivileged 1-core container with 512 MiB RAM and 4 GiB disk.
