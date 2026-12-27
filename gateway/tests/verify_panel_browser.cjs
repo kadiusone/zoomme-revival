@@ -158,7 +158,18 @@ function deliver(request) {
       assert.equal(await page.locator('#slides').inputValue(), landed ? '61' : '62');
       await page.unroute('**/api/settings');
     }
+    await page.route('**/api/settings', route => route.request().method() === 'POST'
+      ? route.fulfill({status: 500, json: {error: 'publication_unknown'}}) : route.continue());
+    await page.locator('#slides').fill('63');
+    await save();
+    await text(page, '#message', 'Nie znamy wyniku zapisu.');
+    await text(page, '#detail', 'Nie potwierdzono trwałości poprzedniego stanu.');
+    assert.ok(await page.locator('#save').isDisabled());
+    await page.locator('#reload').click();
+    await text(page, '#detail', 'Odczyt nie potwierdza trwałości');
+    assert.equal(await page.locator('#slides').inputValue(), '63');
+    await page.unroute('**/api/settings');
     assert.deepEqual(faults, []);
-    console.log('PASS: interrupted response with and without commit, reconciliation by GET, no uncaught JS errors');
+    console.log('PASS: interrupted response with and without commit, injected publication_unknown UI warning and GET reconciliation, no uncaught JS errors');
   } finally { await browser.close(); }
 })().catch(err => { console.error(err); process.exitCode = 1; });

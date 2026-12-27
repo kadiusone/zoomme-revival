@@ -9,7 +9,8 @@ const errors = {sleep: 'Podaj godzinę w formacie GG:MM.', wake: 'Podaj godzinę
   slides: 'Wpisz liczbę całkowitą od 5 do 120 s.', panel: 'Wpisz liczbę całkowitą od 10 do 300 s.'};
 const equalHours = 'Godzina pobudki musi się różnić od godziny snu.';
 const url = '/api/settings';
-let base, latest, sent, mode = 'loading', checked = false;
+let base, latest, sent, mode = 'loading', checked = false, uncertainStorage = false;
+const storageWarning = 'Odczyt nie potwierdza trwałości. Przed ponowną próbą poproś administratora o sprawdzenie dysku gatewaya.';
 
 function clock(n) {
   return [Math.floor(n / 60), n % 60].map(v => String(v).padStart(2, '0')).join(':');
@@ -133,12 +134,12 @@ async function read(focus = false) {
       'bad', 'Ponów odczyt', false, true);
   }
 }
-function conflict(current) {
+function conflict(current, reconciled = false) {
   mode = 'conflict';
   latest = current;
   sync();
-  notice('Ktoś zapisał nowsze ustawienia.',
-    `Na gatewayu jest rewizja ${latest.revision}. Twoich zmian nie zapisano.`, 'warn',
+  notice(reconciled ? 'Stan gatewaya różni się od szkicu.' : 'Ktoś zapisał nowsze ustawienia.',
+    `Na gatewayu jest rewizja ${latest.revision}. ${reconciled ? storageWarning : 'Twoich zmian nie zapisano.'}`, 'warn',
     'Wczytaj aktualne i odrzuć mój szkic', true, true);
   const list = $('diff');
   const v = draft();
@@ -176,6 +177,7 @@ $('form').addEventListener('submit', async event => {
     $(invalid[0]).focus();
     return;
   }
+  uncertainStorage = false;
   mode = 'saving';
   sync();
   notice('Zapisywanie ustawień…');
@@ -201,6 +203,9 @@ $('form').addEventListener('submit', async event => {
         denied ? 'Otwórz właściwy adres HTTPS w dozwolonej sieci.' : 'Gateway odrzucił ustawienia.',
         'bad', '', false, !fieldsWithError.length);
       if (fieldsWithError.length) $(fieldsWithError[0]).focus();
+    } else if (status === 500 && body?.error === 'publication_unknown') {
+      uncertainStorage = true;
+      unknown('Nie potwierdzono trwałości poprzedniego stanu. Odczytaj aktualną rewizję i skontaktuj się z administratorem.');
     } else unknown();
   } catch {
     unknown();
@@ -215,15 +220,17 @@ $('reload').addEventListener('click', async () => {
     $('reload').disabled = true;
     try {
       const current = await fetchSnapshot();
+      const warning = uncertainStorage ? ` ${storageWarning}` : '';
       if (current.revision === base.revision) {
         mode = 'ready';
         sync();
-        notice('Odczytano stan gatewaya.', 'Rewizja nie zmieniła się. Szkic nadal jest w formularzu.', 'warn', '', false, true);
+        notice('Odczytano stan gatewaya.', 'Rewizja nie zmieniła się. Szkic nadal jest w formularzu.' + warning,
+          'warn', '', false, true);
       } else if (fields.every(k => current.settings[k] === sent[k])) {
         useSnapshot(current);
-        notice('Odczytano stan gatewaya.', `Rewizja ${base.revision} zawiera żądane wartości. Brak potwierdzenia z ramki.`,
-          'good', '', false, true);
-      } else conflict(current);
+        notice('Odczytano stan gatewaya.', `Rewizja ${base.revision} zawiera żądane wartości. Brak potwierdzenia z ramki.${warning}`,
+          uncertainStorage ? 'warn' : 'good', '', false, true);
+      } else conflict(current, uncertainStorage);
     } catch {
       unknown('Nie udało się odczytać stanu gatewaya. Szkic nadal jest w formularzu. Spróbuj ponownie.');
     }

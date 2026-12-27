@@ -39,6 +39,8 @@ This is an opt-in setup for a modern phone or desktop browser. It does not chang
 
 The settings endpoint compares the exact `Host` with the configured HTTPS authority. For writes it requires `POST`, the exact HTTPS `Origin`, JSON, a same-origin custom header, and same-origin Fetch Metadata when supplied. No cookies or CORS are needed. Client forwarding headers cannot grant access. These checks protect against ordinary cross-origin browser requests; they are not authentication for clients already inside the allowed network.
 
+When using the gateway signer (even CLI-only), enable the [shared settings lock on the frame service](remote-management.md#enable-the-gateway-settings-signer) before resuming writes. Authenticated frame settings reads and panel reads wait for publication or rollback, so the frame cannot cache a revision that is then successfully rolled back. The legacy response format, bearer check, and OTA/other routes are unchanged. Without a signer, no lock configuration is required. If the panel reports an uncertain outcome, **Check state on the gateway** (`Sprawdź stan na gatewayu`) before retrying; the resulting read is not proof of disk durability or frame application. Follow the [recovery procedure](remote-management.md#recover-after-a-settings-write-error).
+
 ## Home Assistant panel
 
 Place a `home.json` file next to the gateway configuration. Use the following structure with your own HTTPS URL, Home Assistant access token and sensor entity IDs:

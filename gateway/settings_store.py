@@ -1,9 +1,12 @@
 """Validated, signed settings publication shared by the LAN panel and CLI."""
 
 import base64
+from contextlib import contextmanager, ExitStack
 import fcntl
 import json
+import logging
 import os
+from pathlib import Path
 import re
 import subprocess
 import tempfile
@@ -27,7 +30,24 @@ class Conflict(Exception):
 
 
 class DurabilityUnknown(Exception):
-    """The rename completed but the directory could not be synced."""
+    """The replacement was visible on disk and rollback could not be confirmed."""
+
+    def __init__(self, phase, revision):
+        super().__init__(phase)
+        self.revision = revision
+
+
+class PublicationRolledBack(OSError):
+    """Publication failed, but the prior state was restored and synced."""
+
+
+@contextmanager
+def publication_lock(directory, *, exclusive=False):
+    flags = os.O_WRONLY if exclusive else os.O_RDONLY
+    fd = os.open(directory / '.publish.lock', flags | os.O_NOFOLLOW)
+    with os.fdopen(fd, 'wb' if exclusive else 'rb') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        yield
 
 
 def strict_json(raw):
@@ -87,6 +107,10 @@ class SettingsStore:
             openssl(['-verify', self.public_key, '-signature', temp.name], payload)
 
     def read(self):
+        with publication_lock(self.directory):
+            return self._read()[0]
+
+    def _read(self):
         try:
             with self.path.open('rb') as stream:
                 raw = stream.read(LIMIT + 1)
@@ -94,7 +118,7 @@ class SettingsStore:
             # Missing directory or dangling symlink is an error, not a first publication.
             if not self.directory.is_dir() or self.path.is_symlink():
                 raise
-            return {'revision': '0', 'settings': DEFAULTS.copy()}
+            return {'revision': '0', 'settings': DEFAULTS.copy()}, None
         if len(raw) > LIMIT:
             raise ValueError('Settings envelope too large')
         envelope = strict_json(raw)
@@ -116,14 +140,12 @@ class SettingsStore:
             validate(settings)
         except InvalidSettings as exc:
             raise ValueError('Invalid published settings') from exc
-        return {'revision': str(revision), 'settings': settings}
+        return {'revision': str(revision), 'settings': settings}, raw
 
     def publish(self, body):
         previous, settings = parse_submission(body)
-        fd = os.open(self.directory / '.publish.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, 'wb') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            current = self.read()
+        with publication_lock(self.directory, exclusive=True):
+            current, prior = self._read()
             if previous != int(current['revision']):
                 raise Conflict(current)
             revision = max(time.time_ns() // 1000000, previous + 1)
@@ -135,26 +157,49 @@ class SettingsStore:
             self.verify(payload, signature)
             envelope = {name: base64.b64encode(value).decode() for name, value in
                         [('payload', payload), ('signature', signature)]}
-            self.replace((json.dumps(envelope) + '\n').encode())
+            self.replace((json.dumps(envelope) + '\n').encode(), prior, revision)
             return {'revision': str(revision), 'settings': settings}
 
-    def replace(self, data):
+    @contextmanager
+    def _stage(self, data):
+        temp = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=self.directory, prefix='.settings-', delete=False) as stream:
+                temp = Path(stream.name)
+                os.fchmod(stream.fileno(), 0o640)
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            yield temp
+        finally:
+            if temp is not None:
+                try:
+                    temp.unlink(missing_ok=True)
+                except OSError as exc:
+                    logging.warning('Cannot clean up settings staging file %s: %s', temp.name, type(exc).__name__)
+
+    def replace(self, data, prior, revision):
         directory = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            with tempfile.NamedTemporaryFile(dir=self.directory, delete=False) as stream:
-                temp = stream.name
+            with ExitStack() as staged:
+                # Stage a copy, not a hard link: the old file may be root-owned and read-only.
+                backup = staged.enter_context(self._stage(prior)) if prior is not None else None
+                candidate = staged.enter_context(self._stage(data))
+                os.replace(candidate, self.path)
                 try:
-                    os.fchmod(stream.fileno(), 0o640)
-                    stream.write(data)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                    os.replace(temp, self.path)
-                finally:
-                    if os.path.exists(temp):
-                        os.unlink(temp)
-            try:
-                os.fsync(directory)
-            except OSError as exc:
-                raise DurabilityUnknown from exc
+                    os.fsync(directory)
+                except OSError as publish_error:
+                    try:
+                        if backup is None:
+                            self.path.unlink()
+                        else:
+                            os.replace(backup, self.path)
+                    except OSError as exc:
+                        raise DurabilityUnknown('rollback operation failed', revision) from exc
+                    try:
+                        os.fsync(directory)
+                    except OSError as exc:
+                        raise DurabilityUnknown('rollback directory sync failed', revision) from exc
+                    raise PublicationRolledBack from publish_error
         finally:
             os.close(directory)

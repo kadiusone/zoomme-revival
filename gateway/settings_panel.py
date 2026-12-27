@@ -12,7 +12,7 @@ import socketserver
 import subprocess
 import sys
 
-from settings_store import Conflict, DurabilityUnknown, InvalidSettings, SettingsStore, strict_json
+from settings_store import Conflict, DurabilityUnknown, InvalidSettings, PublicationRolledBack, SettingsStore, strict_json
 
 BODY_LIMIT = 4096
 API = '/api/settings'
@@ -120,9 +120,13 @@ def handler(store, authority):
             except InvalidSettings as exc:
                 # Invalid data on disk must not look like form validation; read() normalizes it.
                 self.respond(422, {'error': 'invalid_settings', 'field': exc.field})
-            except DurabilityUnknown:
-                logging.error('Settings rename completed; directory sync failed')
+            except DurabilityUnknown as exc:
+                logging.error('Settings revision %s publication directory sync failed; %s: %s',
+                              exc.revision, exc, type(exc.__cause__).__name__)
                 self.respond(500, {'error': 'publication_unknown'})
+            except PublicationRolledBack:
+                logging.warning('Settings publication directory sync failed; previous state restored and synced')
+                self.respond(503, {'error': 'not_published'})
             except FAILURES as exc:
                 logging.warning('Settings publication failed before rename: %s', type(exc).__name__)
                 self.respond(503, {'error': 'not_published'})
@@ -157,9 +161,14 @@ def main():
         except Conflict:
             print('Settings have changed. Read the current revision before retrying.', file=sys.stderr)
             return 3
-        except DurabilityUnknown:
-            print('Publication outcome uncertain. Read the current revision before retrying.', file=sys.stderr)
+        except DurabilityUnknown as exc:
+            print(f'Publication outcome uncertain for attempted revision {exc.revision} ({exc}). '
+                  'Check storage and read the current revision '
+                  'with status before retrying; see docs/remote-management.md.', file=sys.stderr)
             return 4
+        except PublicationRolledBack:
+            print('Settings not published: directory sync failed; previous state restored and synced.', file=sys.stderr)
+            return 1
         except FAILURES:
             print('Settings not published. Check configuration and signer.', file=sys.stderr)
             return 1

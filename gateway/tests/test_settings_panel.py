@@ -1,9 +1,15 @@
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import fcntl
 import http.client
 from http.server import ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
+from queue import Queue
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -31,6 +37,35 @@ class UnixClient(http.client.HTTPConnection):
         self.sock.connect(str(self.path))
 
 
+def exchange(conn, method, path, headers, body=None):
+    # Send the complete small request together: the server can reject and close
+    # immediately after parsing headers, before a second send() would start.
+    data = b'' if body is None else body.encode()
+    if body is not None:
+        headers = {**headers, 'Content-Length': str(len(data))}
+    request = f'{method} {path} HTTP/1.1\r\n' + ''.join(f'{k}: {v}\r\n' for k, v in headers.items())
+    try:
+        conn.connect()
+        conn.sock.sendall(request.encode('ascii') + b'\r\n' + data)
+        with http.client.HTTPResponse(conn.sock, method=method) as response:
+            response.begin()
+            return response.status, response.read(), response.headers
+    finally:
+        conn.close()
+
+
+@contextmanager
+def serve(handler):
+    with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield lambda: http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=6)
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 class PanelTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -49,6 +84,7 @@ class PanelTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name) / 'management'
         self.root.mkdir()
+        (self.root / '.publish.lock').touch(mode=0o640)
         self.state = self.root / 'settings.json'
         self.sock = Path(tmp.name) / 'panel.sock'
         self.live_key = Path(tmp.name) / 'key.pem'
@@ -70,16 +106,10 @@ class PanelTest(unittest.TestCase):
             process.terminate()
             process.wait(5)
 
-    def request(self, method='GET', path='/api/settings', headers=HEADERS, body=None):
-        conn = UnixClient(self.sock)
-        try:
-            conn.request(method, path, body, headers)
-            response = conn.getresponse()
-            data = response.read()
-            self.assertIsNone(response.getheader('Access-Control-Allow-Origin'))
-            return response.status, json.loads(data) if data and response.getheader('Content-Type') == 'application/json' else data
-        finally:
-            conn.close()
+    def request(self, method='GET', path='/api/settings', headers=HEADERS, body=None, client=None):
+        status, data, response_headers = exchange(client or UnixClient(self.sock), method, path, headers, body)
+        self.assertIsNone(response_headers.get('Access-Control-Allow-Origin'))
+        return status, json.loads(data) if data and response_headers.get('Content-Type') == 'application/json' else data
 
     def save(self, previous, settings=BODY):
         return self.request('POST', body=json.dumps({'previous_revision': previous, 'settings': settings}))
@@ -156,6 +186,150 @@ class PanelTest(unittest.TestCase):
         self.assertEqual(self.state.read_bytes(), before)
         self.assertEqual({p.name for p in self.root.iterdir()}, {'settings.json', '.publish.lock'})
 
+    def test_directory_sync_failure_restores_exact_previous_state(self):
+        from settings_store import DurabilityUnknown, SettingsStore
+        store = SettingsStore(self.root, self.live_key, self.pub)
+        sync = os.fsync
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                self.state.unlink(missing_ok=True)
+                previous = '0'
+                before = None
+                if existing:
+                    status, current = self.save('0')
+                    self.assertEqual(status, 200)
+                    previous = current['revision']
+                    # Preserve even valid noncanonical envelope whitespace verbatim.
+                    before = b' ' + self.state.read_bytes()
+                    self.state.write_bytes(before)
+                directory_syncs = []
+
+                def fail_first_directory_sync(fd):
+                    if stat.S_ISDIR(os.fstat(fd).st_mode):
+                        directory_syncs.append(self.state.read_bytes() if self.state.exists() else None)
+                        if len(directory_syncs) == 1:
+                            raise OSError('synthetic publication directory sync failure')
+                    return sync(fd)
+
+                with patch('settings_store.os.fsync', side_effect=fail_first_directory_sync):
+                    try:
+                        store.publish({'previous_revision': previous, 'settings': {**BODY, 'slides': 66}})
+                    except (OSError, DurabilityUnknown) as exc:
+                        outcome = exc
+                    else:
+                        self.fail('publication did not report the injected failure')
+                self.assertNotEqual(directory_syncs[0], before)
+                self.assertEqual(self.state.read_bytes() if self.state.exists() else None, before)
+                self.assertEqual(directory_syncs[1:], [before])
+                self.assertNotIsInstance(outcome, DurabilityUnknown)
+                self.assertEqual(store.read()['revision'], previous)
+                self.assertEqual({p.name for p in self.root.iterdir()},
+                                 {'.publish.lock', 'settings.json'} if existing else {'.publish.lock'})
+
+    def test_http_distinguishes_confirmed_and_uncertain_rollback(self):
+        from settings_panel import handler
+        from settings_store import SettingsStore
+        store = SettingsStore(self.root, self.live_key, self.pub)
+        sync, replace = os.fsync, os.replace
+        with serve(handler(store, HOST)) as client:
+            for failure in ('publish sync', 'rollback replace', 'rollback sync'):
+                with self.subTest(failure=failure):
+                    self.state.unlink(missing_ok=True)
+                    self.assertEqual(self.save('0')[0], 200)
+                    current, before = store.read(), self.state.read_bytes()
+                    sync_attempts, replacements = [], []
+
+                    def fail_sync(fd):
+                        if stat.S_ISDIR(os.fstat(fd).st_mode):
+                            sync_attempts.append(True)
+                            if len(sync_attempts) == 1 or failure == 'rollback sync':
+                                raise OSError('synthetic directory sync failure')
+                        return sync(fd)
+
+                    def fail_replace(source, dest):
+                        replacements.append(True)
+                        if len(replacements) == 2 and failure == 'rollback replace':
+                            raise OSError('synthetic rollback replace failure')
+                        return replace(source, dest)
+
+                    with patch('settings_store.os.fsync', side_effect=fail_sync), \
+                            patch('settings_store.os.replace', side_effect=fail_replace), \
+                            self.assertLogs(level='WARNING') as logs:
+                        result = self.request('POST', body=json.dumps({'previous_revision': current['revision'],
+                                              'settings': {**BODY, 'slides': 66}}), client=client())
+                    self.assertEqual(result, (503, {'error': 'not_published'}) if failure == 'publish sync'
+                                     else (500, {'error': 'publication_unknown'}))
+                    phase = {'publish sync': 'restored and synced', 'rollback replace': 'rollback operation failed',
+                             'rollback sync': 'rollback directory sync failed'}[failure]
+                    self.assertIn(phase, '\n'.join(logs.output))
+                    self.assertEqual(self.state.read_bytes() == before, failure != 'rollback replace')
+                    read_status, snapshot = self.request(client=client())
+                    self.assertEqual(read_status, 200)
+                    self.assertEqual(snapshot['revision'] == current['revision'], failure != 'rollback replace')
+                    self.assertEqual({p.name for p in self.root.iterdir()}, {'.publish.lock', 'settings.json'})
+
+    def test_settings_gets_wait_during_rollback(self):
+        from server import ImmichGateway, handler as legacy_handler
+        from settings_panel import handler as panel_handler
+        from settings_store import SettingsStore
+        from threading import Event
+        store = SettingsStore(self.root, self.live_key, self.pub)
+        gateway = ImmichGateway({'immich_url': 'http://example.test', 'immich_api_key': 'synthetic',
+                                 'album': 'Synthetic', 'frame_token': 'x' * 32})
+        legacy_headers = {'Host': HOST, 'Authorization': 'Bearer ' + 'x' * 32}
+        self.assertEqual(self.save('0')[0], 200)
+        current, before = store.read(), self.state.read_bytes()
+        paused, resume, readers = Event(), Event(), Queue()
+        sync, flock = os.fsync, fcntl.flock
+
+        def pause_then_fail(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode) and not paused.is_set():
+                paused.set()
+                if not resume.wait(6):
+                    raise TimeoutError('test did not release the writer')
+                raise OSError('synthetic publication directory sync failure')
+            return sync(fd)
+
+        def probe_lock(file, operation):
+            if operation == fcntl.LOCK_SH:
+                try:
+                    flock(file, operation | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    readers.put('blocked')
+                else:
+                    readers.put('not blocked')
+                    return
+            flock(file, operation)
+
+        publish_body = json.dumps({'previous_revision': current['revision'], 'settings': {**BODY, 'slides': 66}})
+        with serve(panel_handler(store, HOST)) as panel, \
+                serve(legacy_handler(gateway, self.root, settings_signer=True)) as legacy, \
+                ThreadPoolExecutor(max_workers=3) as pool, \
+                patch('settings_store.os.fsync', side_effect=pause_then_fail), \
+                patch('settings_store.fcntl.flock', side_effect=probe_lock):
+            post = pool.submit(self.request, 'POST', body=publish_body, client=panel())
+            try:
+                self.assertTrue(paused.wait(4))
+                self.assertNotEqual(self.state.read_bytes(), before)
+                panel_get = pool.submit(self.request, client=panel())
+                frame_get = pool.submit(exchange, legacy(), 'GET', '/v1/manage/settings', legacy_headers)
+                self.assertEqual([readers.get(timeout=4) for _ in range(2)], ['blocked', 'blocked'])
+                self.assertFalse(panel_get.done() or frame_get.done())
+                self.assertEqual(exchange(legacy(), 'GET', '/v1/manage/settings', {'Host': HOST})[0], 401)
+                self.assertEqual(exchange(legacy(), 'GET', '/v1/manage/release', legacy_headers)[0], 404)
+            finally:
+                resume.set()
+            self.assertEqual(post.result(timeout=4), (503, {'error': 'not_published'}))
+            self.assertEqual(panel_get.result(timeout=4), (200, current))
+            self.assertEqual(frame_get.result(timeout=4)[:2], (200, before))
+
+        (self.root / '.publish.lock').unlink()
+        self.assertEqual(self.request()[0], 503)
+        self.assertEqual(self.save(current['revision'])[0], 503)
+        with serve(legacy_handler(gateway, self.root, settings_signer=True)) as legacy:
+            self.assertEqual(exchange(legacy(), 'GET', '/v1/manage/settings', legacy_headers)[0], 502)
+        self.assertEqual(self.state.read_bytes(), before)
+
     def test_existing_frame_http_serves_signed_envelope_without_admin_routes(self):
         from server import ImmichGateway, handler
         self.assertEqual(self.save('0')[0], 200)
@@ -193,10 +367,11 @@ class PanelTest(unittest.TestCase):
         self.assertEqual(self.save('0')[0], 200)
         current = self.request()[1]
         results = []
+        remote = cli.REMOTE.replace("Path('/etc/zoomme-gateway/management')", f'Path({str(self.root)!r})')
+
         def local_gateway(args, operation, data=None):
             if operation == 'status':
-                payload = json.loads(base64.b64decode(json.loads(self.state.read_bytes())['payload']))
-                return json.dumps({'settings': payload}).encode()
+                return subprocess.check_output([sys.executable, '-c', remote, 'status'])
             race.wait(5)
             return subprocess.run(self.args + ['publish'], input=data, capture_output=True, check=True).stdout
 

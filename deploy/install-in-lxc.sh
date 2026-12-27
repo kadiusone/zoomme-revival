@@ -11,7 +11,7 @@ getent group zoomme >/dev/null || groupadd --system zoomme
 id zoomme >/dev/null 2>&1 || useradd --system --gid zoomme --home-dir /var/lib/zoomme-gateway --create-home --shell /usr/sbin/nologin zoomme
 install -d -m 0755 /opt/zoomme-gateway
 install -d -m 0750 -o root -g zoomme /etc/zoomme-gateway
-install -m 0644 "$ROOT/gateway/server.py" "$ROOT/gateway/configure.py" /opt/zoomme-gateway/
+install -m 0644 "$ROOT/gateway/server.py" "$ROOT/gateway/settings_store.py" "$ROOT/gateway/configure.py" /opt/zoomme-gateway/
 install -m 0644 "$ROOT/deploy/zoomme-gateway.service" /etc/systemd/system/zoomme-gateway.service
 install -m 0755 "$ROOT/deploy/configure-service.sh" /usr/local/sbin/zoomme-configure
 systemctl daemon-reload

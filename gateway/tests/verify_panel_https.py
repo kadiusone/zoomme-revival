@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 
-from test_settings_panel import BODY, HOST, HEADERS, PanelTest
+from test_settings_panel import BODY, HOST, HEADERS, PanelTest, exchange
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -64,6 +64,9 @@ def main(output):
         keys(tmp)
         management = tmp / 'management'
         management.mkdir()
+        lock = management / '.publish.lock'
+        lock.touch()
+        lock.chmod(0o640)
         sock = tmp / 'panel.sock'
         port = free_port()
         authority = f'{HOST}:{port}'
@@ -106,12 +109,7 @@ def main(output):
 
         def probe(method='GET', path='/api/settings', source='127.0.0.1', headers=None, body=None):
             connection = LocalTLS(HOST, port, context=tls, timeout=3, source_address=(source, 0))
-            try:
-                connection.request(method, path, body=body, headers=headers or {'Host': authority})
-                res = connection.getresponse()
-                return res.status, res.read(), res.getheaders()
-            finally:
-                connection.close()
+            return exchange(connection, method, path, headers or {'Host': authority}, body)
 
         base = {**HEADERS, 'Host': authority, 'Origin': 'https://' + authority}
         body = json.dumps({'previous_revision': '0', 'settings': BODY})

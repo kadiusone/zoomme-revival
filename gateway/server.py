@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Read-only, album-scoped Immich gateway for the legacy photo frame."""
 import argparse
+from contextlib import nullcontext
 import hmac
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -12,6 +14,8 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from settings_store import publication_lock
 
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 MAX_IMAGE = 8 * 1024 * 1024
@@ -133,7 +137,7 @@ class ImmichGateway:
         return json.loads(data)
 
 
-def handler(gateway, management=None):
+def handler(gateway, management=None, *, settings_signer=False):
     class Handler(BaseHTTPRequestHandler):
         def management_file(self):
             name = MANAGEMENT_FILES.get(self.path)
@@ -143,10 +147,21 @@ def handler(gateway, management=None):
             kind = 'application/json' if name else 'application/vnd.android.package-archive'
             try:
                 path = management / (name or apk[1])
-                with path.open('rb') as file:
-                    limit = 32768 if name else 4194304
-                    data = file.read(limit + 1)
-            except FileNotFoundError:
+                lock = publication_lock(management) if settings_signer and name == 'settings.json' else nullcontext()
+                with lock:
+                    try:
+                        with path.open('rb') as file:
+                            limit = 32768 if name else 4194304
+                            data = file.read(limit + 1)
+                    except FileNotFoundError:
+                        data = None
+            except OSError:
+                if not settings_signer or name != 'settings.json':
+                    raise
+                logging.warning('Cannot read signed settings under the publication lock')
+                self.respond(502, b'{"error":"upstream_unavailable"}')
+                return True
+            if data is None:
                 self.respond(404, b'{"error":"not_found"}')
                 return True
             if len(data) > limit:
@@ -209,7 +224,8 @@ def main():
         except (OSError, ValueError):
             logging.warning('Cannot read Home Assistant configuration')
     gw = ImmichGateway(json.loads(opts.config.read_text()), home=home)
-    with ThreadingHTTPServer((opts.bind, opts.port), handler(gw, opts.management)) as server:
+    settings_signer = os.environ.get('ZOOMME_SETTINGS_SIGNER') == '1'
+    with ThreadingHTTPServer((opts.bind, opts.port), handler(gw, opts.management, settings_signer=settings_signer)) as server:
         logging.info('Listening on %s:%d', opts.bind, opts.port)
         server.serve_forever()
 

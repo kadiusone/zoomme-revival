@@ -22,6 +22,7 @@ DEFAULTS = {'enabled': True, 'sleep': 23 * 60, 'wake': 7 * 60, 'fit': True, 'sli
 
 REMOTE = """
 import base64, fcntl, grp, hashlib, json, os, sys, tempfile
+from contextlib import nullcontext
 from pathlib import Path
 
 root = Path('/etc/zoomme-gateway/management')
@@ -34,8 +35,15 @@ if action == 'status':
     result = {}
     for kind in ('settings', 'release'):
         path = root / (kind + '.json')
-        if path.is_file():
-            result[kind] = decode(json.loads(path.read_bytes()))
+        # A non-root owner identifies the signer store, as for the writer below.
+        lock = nullcontext()
+        if kind == 'settings' and root.is_dir() and root.stat().st_uid != 0:
+            lock = os.fdopen(os.open(root / '.publish.lock', os.O_RDONLY | os.O_NOFOLLOW), 'rb')
+        with lock as fd:
+            if fd is not None:
+                fcntl.flock(fd, fcntl.LOCK_SH)
+            if path.is_file():
+                result[kind] = decode(json.loads(path.read_bytes()))
     print(json.dumps(result))
     sys.exit(0)
 
