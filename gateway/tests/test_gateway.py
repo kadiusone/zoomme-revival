@@ -16,7 +16,7 @@ class GatewayTests(unittest.TestCase):
         self.gw=ImmichGateway({'immich_url':'http://example.test:2283','album':'Zoom.me','immich_api_key':'test-key','frame_token':'a'*32})
     def fake_json(self,path):
         if path=='/albums': return [{'albumName':'Zoom.me','id':ALBUM}]
-        if path=='/albums/'+ALBUM: return {'assets':[{'id':PHOTO,'type':'IMAGE'},{'id':VIDEO,'type':'VIDEO'},{'id':OUTSIDE,'type':'IMAGE','visibility':'locked'}]}
+        if path=='/albums/'+ALBUM: return {'assetCount':3,'assets':[{'id':PHOTO,'type':'IMAGE'},{'id':VIDEO,'type':'VIDEO'},{'id':OUTSIDE,'type':'IMAGE','visibility':'locked'}]}
         raise AssertionError(path)
     def test_scope_and_cache(self):
         with patch.object(self.gw,'json',side_effect=self.fake_json) as mock:
@@ -42,14 +42,15 @@ class GatewayTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             path = Path(name) / 'immich.json'
             first = ImmichGateway(config, snapshot=path)
-            with patch.object(first, 'json', return_value={'assets': [{'id': PHOTO, 'type': 'IMAGE'}]}):
+            with patch.object(first, 'json', return_value={'assetCount': 1, 'assets': [{'id': PHOTO, 'type': 'IMAGE'}]}):
                 self.assertEqual(first.photo_ids(), [PHOTO])
             second = ImmichGateway(config, snapshot=path)
             with patch.object(second, 'json', side_effect=OSError):
                 self.assertEqual(second.photo_ids(), [PHOTO])
             second.expires = 0
-            with patch.object(second, 'json', return_value={'assetCount': 0}):
+            with patch.object(second, 'json', side_effect=[{'assetCount': 0}, OSError]) as upstream:
                 self.assertEqual(second.photo_ids(), [])
+                upstream.assert_called_once_with('/albums/' + ALBUM)
             third = ImmichGateway(config, snapshot=path)
             with patch.object(third, 'json', side_effect=OSError):
                 self.assertEqual(third.photo_ids(), [])
@@ -62,7 +63,7 @@ class GatewayTests(unittest.TestCase):
         responses = {
             '/albums': [{'albumName': 'Zoom.me', 'id': ALBUM}],
             '/albums/' + ALBUM: {'assetCount': 3},
-            '/timeline/buckets?' + bucket_query: [{'timeBucket': '2026-12-01'}],
+            '/timeline/buckets?' + bucket_query: [{'timeBucket': '2026-12-01', 'count': 3}],
             '/timeline/bucket?' + bucket_query + '&timeBucket=2026-12-01': {
                 'id': [PHOTO, VIDEO, OUTSIDE],
                 'isImage': [True, False, True],

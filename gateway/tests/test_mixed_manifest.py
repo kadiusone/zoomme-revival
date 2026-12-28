@@ -26,7 +26,7 @@ SECOND = '00000000-0000-0000-0000-000000000033'
 @contextmanager
 def running(implementation):
     with ThreadingHTTPServer(('127.0.0.1', 0), implementation) as server:
-        t = threading.Thread(target=server.serve_forever)
+        t = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.05})
         t.start()
         try:
             yield f'http://127.0.0.1:{server.server_port}'
@@ -47,6 +47,114 @@ def fetch(base, path, *, method='GET', authorized=True):
 
 
 class MixedManifest(unittest.TestCase):
+    def test_incomplete_immich_enumerations_never_publish(self):
+        album_path = '/api/albums/' + ALBUM
+        buckets_path = '/api/timeline/buckets'
+        bucket_path = '/api/timeline/bucket'
+        first = '00000000-0000-0000-0000-0000000000ab'
+        inline = [{'id': first, 'type': 'IMAGE'}, {'id': SECOND, 'type': 'IMAGE'}]
+
+        def segment(value, *, image=True):
+            return {'id': [value], 'isImage': [image], 'visibility': ['timeline'], 'isTrashed': [False]}
+
+        bucket = {'timeBucket': '2026-11-01', 'count': 1}
+        earlier = {'timeBucket': '2026-10-01', 'count': 1}
+        full = {album_path: {'assetCount': 2}, buckets_path: [bucket, earlier],
+                (bucket_path, False): segment(first), (bucket_path, True): segment(SECOND)}
+        invalid = {
+            'missing bucket': {buckets_path: [bucket]},
+            'empty buckets with positive count': {buckets_path: []},
+            'malformed buckets': {buckets_path: {}},
+            'missing bucket payload': {(bucket_path, True): None},
+            'malformed bucket JSON': {(bucket_path, True): b'{'},
+            'malformed bucket columns': {(bucket_path, True): {**segment(SECOND), 'visibility': []}},
+            'unknown timeline visibility': {(bucket_path, True): {**segment(SECOND), 'visibility': ['unknown']}},
+            'duplicate ID across buckets': {(bucket_path, True): segment(first, image=False)},
+            'case variant across buckets': {(bucket_path, True): segment(first.upper())},
+            'duplicate ID within bucket': {buckets_path: [{**bucket, 'count': 2}],
+                                           (bucket_path, False): {k: v * 2 for k, v in segment(first).items()}},
+            'missing bucket count': {buckets_path: [{'timeBucket': bucket['timeBucket']}, earlier]},
+            'boolean bucket count': {buckets_path: [{**bucket, 'count': True}, earlier]},
+            'floating bucket count': {buckets_path: [{**bucket, 'count': 1.0}, earlier]},
+            'string bucket count': {buckets_path: [{**bucket, 'count': '1'}, earlier]},
+            'bucket count mismatch': {buckets_path: [{**bucket, 'count': 2}, earlier]},
+            'overcounted timeline': {album_path: {'assetCount': 1}},
+            'zero count with nonempty inline assets': {album_path: {'assetCount': 0, 'assets': inline}},
+            'zero count with malformed inline assets': {album_path: {'assetCount': 0, 'assets': None}},
+            'inline without count': {album_path: {'assets': inline[:1]}},
+            'empty inline without count': {album_path: {'assets': []}},
+            'inline with too few assets': {album_path: {'assetCount': 2, 'assets': inline[:1]}},
+            'inline duplicate': {album_path: {'assetCount': 2, 'assets': [inline[0], inline[0]]}},
+            'inline case variant': {album_path: {'assetCount': 2, 'assets': [inline[0],
+                                                                 {'id': first.upper(), 'type': 'VIDEO'}]}},
+            'missing inline payload': {album_path: {'assetCount': 2, 'assets': None}},
+            'malformed inline row': {album_path: {'assetCount': 2, 'assets': [inline[0], {}]}},
+            'unknown inline type': {album_path: {'assetCount': 2, 'assets': [inline[0],
+                                                                            {**inline[1], 'type': 'unknown'}]}},
+            'malformed inline flags': {album_path: {'assetCount': 2, 'assets': [inline[0],
+                                                                               {**inline[1], 'isTrashed': 'false'}]}},
+            'missing album response': {album_path: None},
+            'malformed album JSON': {album_path: b''},
+            'missing timeline count': {album_path: {}},
+            'boolean inline count matching row count': {album_path: {'assetCount': True, 'assets': inline[:1]}},
+        }
+        for label, count in [('bool', True), ('float', 2.0), ('str', '2'), ('negative', -1), ('null', None)]:
+            invalid['invalid timeline count: ' + label] = {album_path: {'assetCount': count}}
+            invalid['invalid inline count: ' + label] = {album_path: {'assetCount': count, 'assets': inline}}
+        responses = full.copy()
+
+        class ImmichFixture(BaseHTTPRequestHandler):
+            def do_GET(self):
+                path = urlsplit(self.path).path
+                key = (path, '2026-10-01' in self.path) if path == bucket_path else path
+                value = responses.get(key)
+                raw = value if isinstance(value, bytes) else json.dumps(value).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *_):
+                pass
+
+        with tempfile.TemporaryDirectory() as name, running(ImmichFixture) as upstream:
+            root = Path(name)
+            (root / 'uploads').mkdir()
+            catalog = UploadCatalog(root / 'uploads')
+            cfg = {'immich_url': upstream, 'album': ALBUM, 'immich_api_key': 'synthetic-key', 'frame_token': TOKEN}
+            view = UploadReader(root / 'uploads')
+
+            def serve_manifest(snapshot):
+                return running(handler(ImmichGateway(cfg, snapshot=snapshot, uploads=view)))
+
+            def manifest(frame):
+                status, raw, _ = fetch(frame, '/v1/photos')
+                return status, json.loads(raw)
+
+            warm = root / 'warm.json'
+            with serve_manifest(warm) as frame:
+                self.assertEqual(manifest(frame), (200, {'ids': [first, SECOND]}))
+            saved = warm.read_bytes()
+            png = picture()
+            uploaded = catalog.upload([item(png)], io.BytesIO(png))[0]['id']
+            expected = (200, {'ids': [first, SECOND, uploaded]})
+            for label, overrides in invalid.items():
+                responses.clear()
+                responses.update(full | overrides)
+                with self.subTest(case=label, snapshot='present'):
+                    with serve_manifest(warm) as frame:
+                        self.assertEqual(manifest(frame), expected)
+                        self.assertEqual(warm.read_bytes(), saved)
+                cold = root / 'cold.json'
+                with self.subTest(case=label, snapshot='absent'):
+                    with serve_manifest(cold) as frame:
+                        self.assertEqual(manifest(frame), (502, {'error': 'upstream_unavailable'}))
+                        self.assertFalse(cold.exists())
+                # Isolate cases even when running this regression against the broken gateway.
+                warm.write_bytes(saved)
+                cold.unlink(missing_ok=True)
+
     def test_wire_contract_and_partial_upstream_failure(self):
         thumbnail = picture('JPEG')
         state = {'mode': 'full', 'resolved': ALBUM}

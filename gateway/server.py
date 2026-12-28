@@ -23,6 +23,7 @@ from settings_store import publication_lock
 from uploads import UploadReader, sync_path
 
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+PHOTO_VISIBILITY = ('timeline', 'archive')
 MAX_IMAGE = 8 * 1024 * 1024
 MAX_JSON = 12 * 1024 * 1024
 MAX_MANIFEST = 2 * 1024 * 1024  # GatewayClient limit on API17
@@ -125,48 +126,64 @@ class ImmichGateway:
             raise AlbumChanged('Album name must match exactly one accessible album')
         return matches[0]
 
-    def timeline_photo_ids(self, album_id):
+    def timeline_assets(self, album_id):
         query = {'albumId': album_id, 'isTrashed': 'false'}
         buckets = self.json('/timeline/buckets?' + urlencode(query))
         if not isinstance(buckets, list):
             raise ValueError('Invalid Immich timeline buckets')
-        seen = set()
+        seen_buckets = set()
         for bucket in buckets:
             key = bucket['timeBucket']
-            if not isinstance(key, str) or not key or key in seen:
+            count = bucket.get('count')
+            if not isinstance(key, str) or not key or key in seen_buckets or type(count) is not int or count < 0:
                 raise ValueError('Invalid Immich timeline bucket')
-            seen.add(key)
+            seen_buckets.add(key)
             params = {**query, 'timeBucket': key}
             assets = self.json('/timeline/bucket?' + urlencode(params))
             columns = [assets.get(name) for name in ('id', 'isImage', 'visibility', 'isTrashed')]
-            if not all(isinstance(column, list) for column in columns) or len({len(column) for column in columns}) != 1:
-                raise ValueError('Invalid Immich timeline response')
-            if 'count' in bucket and bucket['count'] != len(columns[0]):
+            if not all(isinstance(column, list) and len(column) == count for column in columns):
                 raise ValueError('Incomplete Immich timeline bucket')
-            for value, is_image, visibility, is_trashed in zip(*columns):
-                if not UUID.fullmatch(value) or type(is_image) is not bool or type(is_trashed) is not bool or not isinstance(visibility, str):
-                    raise ValueError('Invalid Immich timeline asset')
-                if is_image and not is_trashed and visibility in ('timeline', 'archive'):
-                    yield value
+            yield from zip(*columns)
+
+    def inline_assets(self, assets):
+        if not isinstance(assets, list):
+            raise ValueError('Invalid Immich album assets')
+        for asset in assets:
+            kind = asset['type']
+            if kind not in ('IMAGE', 'VIDEO', 'AUDIO', 'OTHER'):
+                raise ValueError('Invalid Immich album asset type')
+            yield asset['id'], kind == 'IMAGE', asset.get('visibility', 'timeline'), asset.get('isTrashed', False)
 
     def fetch_ids(self, album_id):
         info = self.json('/albums/' + album_id)
         if not isinstance(info, dict):
             raise ValueError('Invalid Immich album')
+        count = info.get('assetCount')
+        if type(count) is not int or count < 0:
+            raise ValueError('Invalid Immich album asset count')
         if 'assets' in info:
-            assets = info['assets']
-            if not isinstance(assets, list) or ('assetCount' in info and info['assetCount'] != len(assets)):
-                raise ValueError('Incomplete Immich album assets')
-            for asset in assets:
-                value = asset['id']
-                if not UUID.fullmatch(value) or not isinstance(asset['type'], str):
-                    raise ValueError('Invalid Immich album asset')
-                if asset['type'] == 'IMAGE' and asset.get('visibility') not in ('hidden', 'locked') and not asset.get('isTrashed', False):
-                    yield value
-        elif type(info.get('assetCount')) is not int or info['assetCount'] < 0:
-            raise ValueError('Missing Immich album asset count')
-        elif info['assetCount']:
-            yield from self.timeline_photo_ids(album_id)
+            rows = self.inline_assets(info['assets'])
+        elif count == 0:
+            return []  # Immich 4 reports an empty album without a timeline request.
+        else:
+            rows = self.timeline_assets(album_id)
+        # A partial HTTP 200 would make the legacy frame prune valid cached photos.
+        assets = {}
+        for value, is_image, visibility, is_trashed in rows:
+            if (not UUID.fullmatch(value) or type(is_image) is not bool or type(is_trashed) is not bool
+                    or visibility not in (*PHOTO_VISIBILITY, 'hidden', 'locked')):
+                raise ValueError('Invalid Immich album asset')
+            key = value.lower()
+            if key in assets or len(assets) >= count:
+                raise ValueError('Inconsistent Immich album assets')
+            assets[key] = (value, is_image, visibility, is_trashed)
+        if len(assets) != count:
+            raise ValueError('Incomplete Immich album assets')
+        ids = [value for value, is_image, visibility, is_trashed in assets.values()
+               if is_image and not is_trashed and visibility in PHOTO_VISIBILITY]
+        if len(ids) > MAX_IDS:
+            raise ValueError('Immich album exceeds frame manifest limit')
+        return ids
 
     def photo_ids(self):
         with self.lock:
@@ -186,14 +203,9 @@ class ImmichGateway:
                 self.ids = None
                 self.remember(album_id, None)
             try:
-                unique = {}
-                for value in self.fetch_ids(album_id):
-                    unique.setdefault(value.lower(), value)
-                    if len(unique) > MAX_IDS:
-                        raise ValueError('Immich album exceeds frame manifest limit')
+                current = self.fetch_ids(album_id)
             except UPSTREAM_FAILURES as exc:
                 return self.stale(exc, now)
-            current = list(unique.values())
             if (self.album_id, self.ids) != (album_id, current):
                 self.remember(album_id, current)
             self.expires = time.monotonic() + 30
