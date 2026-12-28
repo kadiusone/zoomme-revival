@@ -19,6 +19,7 @@
   const MiB = 1048576;
   const errors = {
     invalid_image: 'Nie można odczytać obrazu. Wybierz poprawny JPEG lub PNG.',
+    multiple_frames: 'Plik zawiera wiele klatek. Wybierz statyczny JPEG lub PNG.',
     too_many_pixels: 'Obraz przekracza 24 MP. Zmniejsz obraz i wybierz go ponownie.',
     file_too_large: 'Plik przekracza 12 MiB.',
     batch_too_large: 'Partia przekracza 20 plików lub 64 MiB. Wybierz mniejszą partię.',

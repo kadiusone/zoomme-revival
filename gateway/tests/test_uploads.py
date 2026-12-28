@@ -104,6 +104,19 @@ class UploadTests(unittest.TestCase):
                          ['invalid_image', 'invalid_image', 'too_many_pixels', 'invalid_image', 'published'])
         self.assertEqual(len(catalog.entries()), 1)
 
+    def test_animated_png_is_rejected_without_publication(self):
+        from uploads import UploadCatalog
+        catalog = UploadCatalog(self.root)
+        with Image.new('RGB', (16, 16), 'red') as first, Image.new('RGB', (16, 16), 'blue') as second:
+            with io.BytesIO() as data:
+                first.save(data, format='PNG', save_all=True, append_images=[second], duration=100)
+                animated = data.getvalue()
+        with Image.open(io.BytesIO(animated)) as image:
+            self.assertEqual(image.n_frames, 2)
+        results = catalog.upload([item(animated)], io.BytesIO(animated))
+        self.assertEqual(results, [{'status': 'rejected', 'error': 'multiple_frames'}])
+        self.assertEqual(catalog.entries(), [])
+
     def test_exif_rotation_alpha_and_preview_bounds(self):
         from uploads import UploadCatalog, PREVIEW_MAX
         catalog = UploadCatalog(self.root)

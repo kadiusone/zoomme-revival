@@ -267,6 +267,8 @@ def preview(path, kind):
         with warnings.catch_warnings():
             warnings.simplefilter('ignore', Image.DecompressionBombWarning)
             with Image.open(path, formats=[SOURCE_TYPES[kind]]) as header:
+                if getattr(header, 'n_frames', 1) != 1:
+                    raise UploadError(422, 'multiple_frames')
                 if header.width * header.height > PIXELS_MAX:
                     raise UploadError(422, 'too_many_pixels')
                 header.verify()  # PNG pixel streams can otherwise decode despite bad CRCs.
