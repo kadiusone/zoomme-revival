@@ -69,3 +69,31 @@ input[aria-invalid=true]{border-color:var(--red)!important}
 @media(min-width:760px){.status{grid-column:2;grid-row:1}
 .editor{grid-column:1;grid-row:1}
 }
+
+.panel-links,.photo-actions{display:flex;align-items:center;gap:8px 16px;flex-wrap:wrap;margin-top:8px}
+.panel-links a{display:inline-flex;align-items:center;min-height:44px;color:var(--accent);font-weight:700;text-underline-offset:.2em}
+.photos{margin-top:28px;overflow-wrap:anywhere}
+.photos header p,#library-state,#delete-result{margin-top:8px}
+.photos h3{margin:0 0 8px;font-size:16px}
+.photo-columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));border-top:1px solid var(--line)}
+.photo-columns>.group+.group{border-top:0;border-left:1px solid var(--line)}
+#upload-files{margin-top:8px;max-width:100%;padding:5px 8px}
+#upload-files::file-selector-button{font:inherit;min-height:34px}
+#upload-results,.photos details{margin-top:16px}
+.photos summary{min-height:44px;padding:10px 0;color:var(--accent);cursor:pointer;font-weight:650}
+.photo-rows{list-style:none;padding:0;margin:8px 0 0}
+.photo-rows li{display:flex;align-items:flex-start;justify-content:space-between;gap:8px 12px;border-top:1px solid var(--line);padding:10px 0}
+.photo-rows li>div{min-width:0}
+.photo-rows progress{display:block;width:min(180px,100%);accent-color:var(--accent)}
+.photo-state{display:table;margin-top:3px;font-size:14px;padding:2px 6px;border-radius:4px}
+.photo-state[data-tone=bad]{color:var(--red);background:var(--red-bg)}
+.photo-state[data-tone=warn]{color:var(--amber);background:var(--amber-bg)}
+.photo-state[data-tone=good]{color:var(--accent);background:var(--green-bg)}
+.photo-danger{color:var(--red);border-color:var(--red)}
+#upload-confirm{color:var(--ink);background:var(--paper);border:1px solid var(--edge);border-radius:12px;width:min(460px,calc(100% - 32px));padding:20px;overflow-wrap:anywhere}
+#upload-confirm::backdrop{background:#172a2370}
+#upload-confirm p{margin-top:8px}
+#upload-confirm .photo-actions{justify-content:flex-end}
+@media(max-width:759px){.photo-columns{grid-template-columns:minmax(0,1fr)}
+.photo-columns>.group+.group{border-top:1px solid var(--line);border-left:0}}
+@media(max-width:399px){.photo-rows li{display:block}.photo-rows li button{margin-top:8px}}

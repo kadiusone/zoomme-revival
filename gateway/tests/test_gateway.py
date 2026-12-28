@@ -35,6 +35,28 @@ class GatewayTests(unittest.TestCase):
         with patch.object(self.gw,'json',return_value=[{'albumName':'Zoom.me','id':ALBUM},{'albumName':'Zoom.me','id':PHOTO}]):
             with self.assertRaises(ValueError): self.gw.photo_ids()
 
+    def test_outage_and_empty_snapshot_are_not_interchangeable(self):
+        import tempfile
+        config = {'immich_url': 'http://example.test', 'album': ALBUM,
+                  'immich_api_key': 'test-key', 'frame_token': 'a' * 32}
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / 'immich.json'
+            first = ImmichGateway(config, snapshot=path)
+            with patch.object(first, 'json', return_value={'assets': [{'id': PHOTO, 'type': 'IMAGE'}]}):
+                self.assertEqual(first.photo_ids(), [PHOTO])
+            second = ImmichGateway(config, snapshot=path)
+            with patch.object(second, 'json', side_effect=OSError):
+                self.assertEqual(second.photo_ids(), [PHOTO])
+            second.expires = 0
+            with patch.object(second, 'json', return_value={'assetCount': 0}):
+                self.assertEqual(second.photo_ids(), [])
+            third = ImmichGateway(config, snapshot=path)
+            with patch.object(third, 'json', side_effect=OSError):
+                self.assertEqual(third.photo_ids(), [])
+            changed = ImmichGateway({**config, 'album': PHOTO}, snapshot=path)
+            with patch.object(changed, 'json', side_effect=OSError), self.assertRaises(OSError):
+                changed.photo_ids()
+
     def test_immich_four_reads_only_visible_images_in_the_album(self):
         bucket_query = 'albumId=' + ALBUM + '&isTrashed=false'
         responses = {

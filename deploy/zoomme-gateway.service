@@ -18,6 +18,10 @@ PrivateTmp=true
 ProtectSystem=full
 ProtectHome=true
 UMask=0077
+StateDirectory=zoomme-immich
+StateDirectoryMode=0700
+Environment=ZOOMME_IMMICH_SNAPSHOT=/var/lib/zoomme-immich/album.json
+ReadOnlyPaths=-/var/lib/zoomme-gateway/uploads
 
 [Install]
 WantedBy=multi-user.target

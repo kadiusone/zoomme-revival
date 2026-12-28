@@ -8,8 +8,8 @@
 <body>
 <header class="brandline"><div><svg aria-hidden="true" width="26" height="22" viewBox="0 0 26 22" fill="none"><rect x="1" y="1" width="24" height="20" rx="3" stroke="currentColor" stroke-width="2"/><path d="m4 16 6-7 4 5 3-3 5 5" stroke="currentColor" stroke-width="2"/></svg><span class="brand">Zoom.me</span><span class="tag">Sieć lokalna</span></div></header>
 <main class="shell">
-<header class="intro"><div class="eyebrow">Panel domowy</div><h1>Ustawienia ramki</h1><p>Osoby z dostępem do tego panelu w dozwolonej sieci mogą zmieniać ustawienia bez logowania.</p></header>
-<div class="grid">
+<header class="intro"><div class="eyebrow">Panel domowy</div><h1>Ustawienia ramki</h1><p>Osoby z dostępem do tego panelu w dozwolonej sieci mogą zmieniać ustawienia i zarządzać zdjęciami bez logowania.</p><nav class="panel-links" aria-label="Sekcje panelu"><a href="#ustawienia">Ustawienia</a><a href="#zdjecia">Zdjęcia z panelu</a></nav></header>
+<div class="grid" id="ustawienia" tabindex="-1">
 <aside class="paper status" aria-labelledby="statusTitle"><h2 id="statusTitle">Status ustawień</h2><dl><dt>Rewizja na gatewayu</dt><dd id="rev">—</dd><dt>Potwierdzenie zastosowania</dt><dd id="frame">—</dd></dl></aside>
 <div class="editor">
 <noscript><p class="notice">Aby edytować ustawienia, włącz JavaScript w przeglądarce.</p></noscript>
@@ -29,7 +29,34 @@
 </form>
 </div>
 </div>
+<section class="photos paper" aria-labelledby="zdjecia">
+<header class="group"><h2 id="zdjecia" tabindex="-1">Zdjęcia z panelu</h2>
+<p>Dodane zdjęcia uzupełniają pokaz z albumu Immich. Zdjęć z Immich nie można tutaj usuwać.</p>
+<p><strong>Zachowujemy tylko podgląd JPEG, nie oryginał.</strong> Zachowaj oryginały u siebie.</p>
+<p>Po publikacji w katalogu ramka może pobrać zdjęcie przy następnym udanym odświeżeniu. Panel nie potwierdza, czy zdjęcie zostało wyświetlone.</p></header>
+<div class="photo-columns">
+<section class="group" aria-labelledby="upload-title"><h3 id="upload-title">Dodaj zdjęcia</h3>
+<form id="upload"><label class="label" for="upload-files">Wybierz pliki</label>
+<p class="hint" id="upload-limits">JPEG lub PNG · do 12 MiB i 24 MP na plik · do 20 plików i 64 MiB naraz.</p>
+<input id="upload-files" type="file" multiple accept="image/jpeg,image/png,.jpg,.jpeg,.png" aria-describedby="upload-limits upload-selection">
+<ul id="upload-choices" class="photo-rows"></ul>
+<div class="photo-actions"><button id="upload-send" class="primary" disabled>Prześlij zdjęcia</button><small id="upload-selection">Nie wybrano plików.</small></div></form>
+<h3 id="upload-results" tabindex="-1">Wynik przesyłania</h3><p class="hint" id="upload-summary">Tutaj zobaczysz postęp i wynik każdego pliku.</p><ul class="photo-rows" id="upload-queue"></ul>
+<details><summary>Limity i format podglądu</summary><p class="hint">Biblioteka: do 500 zdjęć i 1 GiB. Podgląd JPEG: do 1920 × 1080 i 2 000 000 bajtów. Zdjęcia są przetwarzane po jednym. Miejsce robocze: do 64 MiB; po zapisie na dysku musi pozostać co najmniej 512 MiB wolnego.</p></details>
+</section>
+<section class="group" aria-labelledby="library-title"><h3 id="library-title" tabindex="-1">Zdjęcia dodane z panelu</h3>
+<p class="hint">Tylko opublikowane podglądy. To nie jest lista zdjęć z Immich ani z pamięci ramki.</p>
+<div class="photo-actions"><button id="upload-refresh" type="button">Odśwież listę</button></div>
+<p id="library-state">Odczytywanie listy…</p><p id="delete-result"></p><ul class="photo-rows" id="upload-library"></ul></section>
+</div>
+<p class="sr" id="upload-live" role="status" aria-atomic="true"></p>
+</section>
 </main>
+<dialog id="upload-confirm" aria-labelledby="delete-title" aria-describedby="delete-detail">
+<h2 id="delete-title">Usunąć zdjęcie z panelu?</h2><p id="delete-name"></p>
+<p id="delete-detail">Usuniemy podgląd z katalogu. Nie zmienimy albumu Immich. Ramka offline może nadal pokazywać wcześniej pobraną kopię.</p>
+<form method="dialog" class="photo-actions"><button value="cancel" autofocus>Anuluj</button><button value="delete" class="photo-danger">Usuń zdjęcie</button></form></dialog>
 <script src="/panel.js" defer></script>
+<script src="/photos.js" defer></script>
 </body>
 </html>

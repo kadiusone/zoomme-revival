@@ -68,28 +68,44 @@ def main(output):
         lock.touch()
         lock.chmod(0o640)
         sock = tmp / 'panel.sock'
+        upload_sock = tmp / 'uploads.sock'
+        upload_root = tmp / 'uploads'
         port = free_port()
         authority = f'{HOST}:{port}'
         command = [sys.executable, str(ROOT / 'gateway/settings_panel.py'), '--management', str(management),
                    '--key', str(tmp / 'settings.key'), '--public-key', str(tmp / 'settings.pub')]
         panel = subprocess.Popen(command + ['serve', '--socket', str(sock), '--authority', authority])
         stack.callback(PanelTest.stop, panel)
+        photos = os.environ.get('ZM03_VERIFY') == '1'
+        if photos:
+            from test_uploads import picture
+            upload_root.mkdir()
+            (tmp / 'blue.png').write_bytes(picture(color='blue'))
+            (tmp / 'red.png').write_bytes(picture(color='red'))
+            (tmp / 'green.png').write_bytes(picture(color='green'))
+            uploader = subprocess.Popen([sys.executable, str(ROOT / 'gateway/upload_panel.py'),
+                                         '--root', str(upload_root), '--socket', str(upload_sock), '--authority', authority])
+            stack.callback(PanelTest.stop, uploader)
         for _ in range(100):
-            if sock.is_socket() or panel.poll() is not None:
+            if sock.is_socket() and (not photos or upload_sock.is_socket()):
                 break
             time.sleep(.025)
         assert sock.is_socket() and sock.stat().st_mode & 0o777 == 0o660
         # All panel IPC is Unix-only. Inspect the actual process descriptors, not just its config.
-        sockets = {p.readlink().as_posix().removeprefix('socket:[').removesuffix(']')
-                   for p in Path(f'/proc/{panel.pid}/fd').iterdir() if p.readlink().as_posix().startswith('socket:[')}
         unix = {line.split()[6] for line in Path('/proc/net/unix').read_text().splitlines()[1:]}
-        assert sockets and sockets <= unix
+        for process in [panel, uploader] if photos else [panel]:
+            sockets = {p.readlink().as_posix().removeprefix('socket:[').removesuffix(']')
+                       for p in Path(f'/proc/{process.pid}/fd').iterdir() if p.readlink().as_posix().startswith('socket:[')}
+            assert sockets and sockets <= unix
+        if photos:
+            assert upload_sock.stat().st_mode & 0o777 == 0o660
         print('PASS: backend owns only a private Unix listener (mode 0660), no direct TCP listener', flush=True)
         sample = (ROOT / 'deploy/zoomme-settings.nginx.example.conf').read_text()
         for old, new in {'192.0.2.10:443': f'127.0.0.1:{port}', '192.0.2.0/24': '127.0.0.1/32',
                          'settings.zoomme.home.arpa': HOST, '/etc/zoomme-settings/tls/fullchain.pem': str(tmp/'tls.pem'),
                          '/etc/zoomme-settings/tls/key.pem': str(tmp/'tls.key'),
-                         '/run/zoomme-settings/panel.sock': str(sock)}.items():
+                         '/run/zoomme-settings/panel.sock': str(sock),
+                         '/run/zoomme-uploads/panel.sock': str(upload_sock)}.items():
             sample = sample.replace(old, new)
         config = tmp / 'nginx.conf'
         config.write_text('pid nginx.pid; error_log stderr; events {}\nhttp {\n'
@@ -124,6 +140,19 @@ def main(output):
         assert not (management / 'settings.json').exists()
         print('PASS: hostname-verified TLS with test CA, allowed source read, denied source read/write, '
               'client forwarding headers ignored, wrong Host and Origin rejected, no state change', flush=True)
+        if photos:
+            photo_headers = {'Host': authority, 'Origin': 'https://' + authority, 'X-Zoomme-Photos': '1'}
+            assert probe(path='/api/uploads', headers=photo_headers)[:2] == (200, b'{"photos": []}')
+            assert probe(path='/api/uploads', source='127.0.0.2', headers={**photo_headers, 'X-Forwarded-For': '127.0.0.1'})[0] == 403
+            assert probe('POST', '/api/uploads', source='127.0.0.2', headers=photo_headers)[0] == 403
+            assert probe(path='/api/uploads', headers={**photo_headers, 'Host': 'other.test'})[0] == 403
+            assert probe(path='/api/uploads', headers={**photo_headers, 'Origin': 'https://other.test'})[0] == 403
+            assert probe('OPTIONS', '/api/uploads', headers=photo_headers)[0] == 405
+            assert probe('POST', '/api/uploads', headers=photo_headers)[0] == 415
+            assert probe('POST', '/api/uploads', headers={**photo_headers, 'Content-Length': '67133445'})[0] == 413
+            assert probe('POST', '/api/settings', headers={**base, 'Content-Length': '4097'})[0] == 413
+            assert probe(path='/uploads/catalog.sqlite3', headers=photo_headers)[0] == 404
+            print('PASS: upload host/origin/method/content/LAN guards and separate nginx limits; no state file route', flush=True)
         home = tmp / 'home'
         db = home / '.pki/nssdb'
         db.mkdir(parents=True)
@@ -132,6 +161,9 @@ def main(output):
         (tmp / 'publisher.json').write_text(json.dumps(command + ['publish']))
         run(['node', str(Path(__file__).with_name('verify_panel_browser.cjs')),
              'https://' + authority, str(output), str(tmp)], env={**os.environ, 'HOME': str(home)})
+        if photos:
+            run(['node', str(Path(__file__).with_name('verify_upload_browser.cjs')),
+                 'https://' + authority, str(output), str(tmp)], env={**os.environ, 'HOME': str(home)})
 
 
 if __name__ == '__main__':

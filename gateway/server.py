@@ -2,11 +2,15 @@
 """Read-only, album-scoped Immich gateway for the legacy photo frame."""
 import argparse
 from contextlib import nullcontext
+import hashlib
 import hmac
+from http.client import HTTPException
 import json
 import logging
 import os
 import re
+import sqlite3
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,10 +20,14 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from settings_store import publication_lock
+from uploads import UploadReader, sync_path
 
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 MAX_IMAGE = 8 * 1024 * 1024
 MAX_JSON = 12 * 1024 * 1024
+MAX_MANIFEST = 2 * 1024 * 1024  # GatewayClient limit on API17
+MAX_IDS = (MAX_MANIFEST - len(b'{"ids":[]}')) // 39
+UPSTREAM_FAILURES = (OSError, HTTPException, ValueError, TypeError, KeyError, AttributeError, RecursionError)
 MANAGEMENT_FILES = {
     '/v1/manage/settings': 'settings.json',
     '/v1/manage/release': 'release.json',
@@ -32,8 +40,12 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+class AlbumChanged(ValueError):
+    pass
+
+
 class ImmichGateway:
-    def __init__(self, cfg, opener=None, home=None):
+    def __init__(self, cfg, opener=None, home=None, *, snapshot=None, uploads=None):
         address = cfg['immich_url'].rstrip('/')
         parsed = urlsplit(address)
         if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
@@ -47,9 +59,13 @@ class ImmichGateway:
         self.opener = opener or build_opener(NoRedirect())
         self.lock = threading.Lock()
         self.expires = 0
-        self.ids = []
+        self.ids = None
+        self.snapshot = snapshot
+        self.source = hashlib.sha256(json.dumps([self.api, self.album, self.api_key]).encode()).hexdigest()
         self.album_id = self.album if UUID.fullmatch(self.album) else None
+        self.uploads = uploads
         self.home = home
+        self.load_snapshot()
 
     def authorized(self, value):
         return hmac.compare_digest(value or '', 'Bearer ' + self.token)
@@ -60,48 +76,163 @@ class ImmichGateway:
             data = res.read(limit + 1)
             if len(data) > limit:
                 raise ValueError('Upstream response too large')
+            length = res.headers.get('Content-Length')
+            if length is not None and (not length.isdecimal() or int(length) != len(data)):
+                raise ValueError('Incomplete upstream response')
             return data, res.headers.get_content_type()
 
     def json(self, path):
         return json.loads(self.request(path, MAX_JSON, 'application/json')[0])
 
-    def timeline_photo_ids(self):
-        query = {'albumId': self.album_id, 'isTrashed': 'false'}
-        for bucket in self.json('/timeline/buckets?' + urlencode(query)):
-            params = {**query, 'timeBucket': bucket['timeBucket']}
+    def load_snapshot(self):
+        if self.snapshot is None:
+            return
+        try:
+            with self.snapshot.open('rb') as file:
+                saved = json.loads(file.read(MAX_MANIFEST + 512))
+            if saved['source'] == self.source and UUID.fullmatch(saved['album_id']):
+                ids = saved['ids']
+                if ids is None or (isinstance(ids, list) and len(ids) <= MAX_IDS and all(UUID.fullmatch(i) for i in ids)):
+                    self.album_id, self.ids = saved['album_id'], ids
+        except FileNotFoundError:
+            pass
+        except UPSTREAM_FAILURES:
+            logging.warning('Cannot read the Immich snapshot')
+
+    def remember(self, album_id, ids):
+        if self.snapshot is not None:
+            with tempfile.NamedTemporaryFile(dir=self.snapshot.parent, prefix='.immich-', delete=False) as file:
+                temp = Path(file.name)
+                try:
+                    file.write(json.dumps({'source': self.source, 'album_id': album_id, 'ids': ids},
+                                          separators=(',', ':')).encode())
+                    file.flush()
+                    os.fsync(file.fileno())
+                    os.replace(temp, self.snapshot)
+                    sync_path(self.snapshot.parent)
+                finally:
+                    temp.unlink(missing_ok=True)
+        self.album_id, self.ids = album_id, ids
+
+    def resolve_album(self):
+        if UUID.fullmatch(self.album):
+            return self.album
+        albums = self.json('/albums')
+        if not isinstance(albums, list):
+            raise ValueError('Invalid Immich album list')
+        matches = [a['id'] for a in albums if a.get('albumName') == self.album and UUID.fullmatch(a['id'])]
+        if len(matches) != 1:
+            raise AlbumChanged('Album name must match exactly one accessible album')
+        return matches[0]
+
+    def timeline_photo_ids(self, album_id):
+        query = {'albumId': album_id, 'isTrashed': 'false'}
+        buckets = self.json('/timeline/buckets?' + urlencode(query))
+        if not isinstance(buckets, list):
+            raise ValueError('Invalid Immich timeline buckets')
+        seen = set()
+        for bucket in buckets:
+            key = bucket['timeBucket']
+            if not isinstance(key, str) or not key or key in seen:
+                raise ValueError('Invalid Immich timeline bucket')
+            seen.add(key)
+            params = {**query, 'timeBucket': key}
             assets = self.json('/timeline/bucket?' + urlencode(params))
             columns = [assets.get(name) for name in ('id', 'isImage', 'visibility', 'isTrashed')]
             if not all(isinstance(column, list) for column in columns) or len({len(column) for column in columns}) != 1:
                 raise ValueError('Invalid Immich timeline response')
+            if 'count' in bucket and bucket['count'] != len(columns[0]):
+                raise ValueError('Incomplete Immich timeline bucket')
             for value, is_image, visibility, is_trashed in zip(*columns):
-                if is_image is True and is_trashed is False and visibility in ('timeline', 'archive') and UUID.fullmatch(value):
+                if not UUID.fullmatch(value) or type(is_image) is not bool or type(is_trashed) is not bool or not isinstance(visibility, str):
+                    raise ValueError('Invalid Immich timeline asset')
+                if is_image and not is_trashed and visibility in ('timeline', 'archive'):
                     yield value
+
+    def fetch_ids(self, album_id):
+        info = self.json('/albums/' + album_id)
+        if not isinstance(info, dict):
+            raise ValueError('Invalid Immich album')
+        if 'assets' in info:
+            assets = info['assets']
+            if not isinstance(assets, list) or ('assetCount' in info and info['assetCount'] != len(assets)):
+                raise ValueError('Incomplete Immich album assets')
+            for asset in assets:
+                value = asset['id']
+                if not UUID.fullmatch(value) or not isinstance(asset['type'], str):
+                    raise ValueError('Invalid Immich album asset')
+                if asset['type'] == 'IMAGE' and asset.get('visibility') not in ('hidden', 'locked') and not asset.get('isTrashed', False):
+                    yield value
+        elif type(info.get('assetCount')) is not int or info['assetCount'] < 0:
+            raise ValueError('Missing Immich album asset count')
+        elif info['assetCount']:
+            yield from self.timeline_photo_ids(album_id)
 
     def photo_ids(self):
         with self.lock:
             now = time.monotonic()
             if now < self.expires:
                 return list(self.ids)
-            if not self.album_id:
-                matches = [a['id'] for a in self.json('/albums') if a.get('albumName') == self.album and UUID.fullmatch(a.get('id', ''))]
-                if len(matches) != 1:
-                    raise ValueError('Album name must match exactly one accessible album')
-                self.album_id = matches[0]
-            info = self.json('/albums/' + self.album_id)
-            ids = []
-            if 'assets' in info:
-                for asset in info['assets']:
-                    value = asset.get('id', '')
-                    if asset.get('type') == 'IMAGE' and UUID.fullmatch(value) and asset.get('visibility') not in ('hidden', 'locked') and not asset.get('isTrashed', False):
-                        ids.append(value)
-            elif info.get('assetCount') != 0:
-                ids.extend(self.timeline_photo_ids())
-            self.ids = list(dict.fromkeys(ids))
-            self.expires = now + 30
+            try:
+                album_id = self.resolve_album()
+            except AlbumChanged:
+                if self.album_id:
+                    self.ids = None
+                    self.remember(self.album_id, None)
+                raise
+            except UPSTREAM_FAILURES as exc:
+                return self.stale(exc, now)
+            if self.album_id != album_id and self.ids is not None:
+                self.ids = None
+                self.remember(album_id, None)
+            try:
+                unique = {}
+                for value in self.fetch_ids(album_id):
+                    unique.setdefault(value.lower(), value)
+                    if len(unique) > MAX_IDS:
+                        raise ValueError('Immich album exceeds frame manifest limit')
+            except UPSTREAM_FAILURES as exc:
+                return self.stale(exc, now)
+            current = list(unique.values())
+            if (self.album_id, self.ids) != (album_id, current):
+                self.remember(album_id, current)
+            self.expires = time.monotonic() + 30
             return list(self.ids)
 
+    def stale(self, exc, now):
+        if isinstance(exc, HTTPError) and 400 <= exc.code < 500 and exc.code not in (408, 429):
+            if self.album_id and self.ids is not None:
+                self.ids = None
+                self.remember(self.album_id, None)
+            raise OSError('Immich rejected the album request') from exc
+        if self.ids is None:
+            if isinstance(exc, ValueError):
+                raise exc
+            raise OSError('No complete Immich snapshot') from exc
+        logging.warning('Immich unavailable; using the last complete album snapshot')
+        self.expires = now + 5
+        return list(self.ids)
+
+    def manifest(self):
+        ids = self.photo_ids()
+        if self.uploads is not None:
+            local = [row['id'] for row in self.uploads.entries()]
+            if not set(local).isdisjoint(i.lower() for i in ids):
+                raise ValueError('Photo ID collision between sources')
+            ids.extend(local)
+        data = json.dumps({'ids': ids}, separators=(',', ':')).encode()
+        if len(data) > MAX_MANIFEST:
+            raise ValueError('Frame manifest too large')
+        return data
+
     def photo(self, value):
-        if not UUID.fullmatch(value) or value not in self.photo_ids():
+        if not UUID.fullmatch(value):
+            raise KeyError('Photo not in selected album')
+        if self.uploads is not None:
+            jpeg = self.uploads.read(value)
+            if jpeg is not None:
+                return jpeg, 'image/jpeg'
+        if value not in self.photo_ids():
             raise KeyError('Photo not in selected album')
         data, content_type = self.request('/assets/' + value + '/thumbnail?size=preview', MAX_IMAGE, 'image/jpeg,image/webp,image/png')
         if content_type not in ('image/jpeg', 'image/png', 'image/webp'):
@@ -186,7 +317,7 @@ def handler(gateway, management=None, *, settings_signer=False):
                     self.respond(401, b'{"error":"unauthorized"}')
                     return
                 if self.path == '/v1/photos':
-                    self.respond(200, json.dumps({'ids': gateway.photo_ids()}).encode())
+                    self.respond(200, gateway.manifest())
                 elif self.path == '/v1/home' and gateway.home:
                     self.respond(200, json.dumps(gateway.home_panel()).encode())
                 elif self.path.startswith('/v1/photo/'):
@@ -198,7 +329,7 @@ def handler(gateway, management=None, *, settings_signer=False):
                     self.respond(404, b'{"error":"not_found"}')
             except KeyError:
                 self.respond(404, b'{"error":"not_found"}')
-            except (HTTPError, OSError, ValueError, TypeError) as exc:
+            except (HTTPException, OSError, ValueError, TypeError, sqlite3.Error) as exc:
                 logging.warning('Gateway upstream failure: %s', type(exc).__name__)
                 self.respond(502, b'{"error":"upstream_unavailable"}')
 
@@ -214,6 +345,10 @@ def main():
     parser.add_argument('--bind', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8787)
     parser.add_argument('--management', type=Path, default=Path('/etc/zoomme-gateway/management'))
+    parser.add_argument('--snapshot', type=Path, default=Path(os.environ['ZOOMME_IMMICH_SNAPSHOT'])
+                        if 'ZOOMME_IMMICH_SNAPSHOT' in os.environ else None)
+    parser.add_argument('--uploads', type=Path, default=Path(os.environ['ZOOMME_UPLOADS'])
+                        if 'ZOOMME_UPLOADS' in os.environ else None)
     opts = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
     home_config = opts.config.with_name('home.json')
@@ -223,7 +358,8 @@ def main():
             home = json.loads(home_config.read_text())
         except (OSError, ValueError):
             logging.warning('Cannot read Home Assistant configuration')
-    gw = ImmichGateway(json.loads(opts.config.read_text()), home=home)
+    gw = ImmichGateway(json.loads(opts.config.read_text()), home=home, snapshot=opts.snapshot,
+                       uploads=UploadReader(opts.uploads.resolve()) if opts.uploads else None)
     settings_signer = os.environ.get('ZOOMME_SETTINGS_SIGNER') == '1'
     with ThreadingHTTPServer((opts.bind, opts.port), handler(gw, opts.management, settings_signer=settings_signer)) as server:
         logging.info('Listening on %s:%d', opts.bind, opts.port)

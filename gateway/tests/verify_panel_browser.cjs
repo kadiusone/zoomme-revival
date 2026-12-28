@@ -69,6 +69,10 @@ function deliver(request) {
       console.log(`Contrast ${a}/${b}: ${ratio.toFixed(2)}:1`);
     }
     await page.keyboard.press('Tab');
+    assert.equal(await page.evaluate(() => document.activeElement.getAttribute('href')), '#ustawienia');
+    await page.keyboard.press('Tab');
+    assert.equal(await page.evaluate(() => document.activeElement.getAttribute('href')), '#zdjecia');
+    await page.keyboard.press('Tab');
     assert.equal(await page.evaluate(() => document.activeElement.id), 'enabled');
     assert.equal(await page.locator('#enabled').evaluate(el => getComputedStyle(el).outlineWidth), '3px');
     for (const width of [1440, 390, 320, 720]) {

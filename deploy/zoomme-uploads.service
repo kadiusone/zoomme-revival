@@ -1,0 +1,24 @@
+[Unit]
+Description=Zoom.me LAN photo uploads (private Unix socket, no signer)
+ConditionPathIsDirectory=/var/lib/zoomme-gateway/uploads
+
+[Service]
+User=zoomme-uploads
+Group=zoomme-photo-proxy
+EnvironmentFile=/etc/zoomme-settings/panel.env
+ExecStart=/usr/bin/python3 /opt/zoomme-gateway/upload_panel.py --authority ${SETTINGS_AUTHORITY}
+RuntimeDirectory=zoomme-uploads
+RuntimeDirectoryMode=0750
+UMask=0027
+ProtectSystem=strict
+ReadWritePaths=/var/lib/zoomme-gateway/uploads
+InaccessiblePaths=-/etc/zoomme-settings -/etc/zoomme-gateway -/var/lib/zoomme-immich -/run/zoomme-settings
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=384M
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

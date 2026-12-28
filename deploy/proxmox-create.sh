@@ -30,7 +30,7 @@ for i in $(seq 1 30); do
 done
 pct exec "$CTID" -- ip -4 route show default | grep -q '^default' || { echo "CT $CTID created but has no default route; configure networking before installing." >&2; exit 1; }
 pct exec "$CTID" -- mkdir -p /tmp/zoomme-deploy/gateway /tmp/zoomme-deploy/deploy
-for f in gateway/server.py gateway/configure.py deploy/install-in-lxc.sh deploy/configure-service.sh deploy/zoomme-gateway.service; do
+for f in gateway/server.py gateway/settings_store.py gateway/uploads.py gateway/configure.py deploy/install-in-lxc.sh deploy/configure-service.sh deploy/zoomme-gateway.service; do
   pct push "$CTID" "$ROOT/$f" "/tmp/zoomme-deploy/$f"
 done
 pct exec "$CTID" -- bash /tmp/zoomme-deploy/deploy/install-in-lxc.sh

@@ -18,6 +18,7 @@ BODY_LIMIT = 4096
 API = '/api/settings'
 ASSETS = {'/': ('index.html', 'text/html; charset=utf-8'),
           '/panel.css': ('panel.css', 'text/css; charset=utf-8'),
+          '/photos.js': ('photos.js', 'text/javascript; charset=utf-8'),
           '/panel.js': ('panel.js', 'text/javascript; charset=utf-8')}
 FAILURES = (OSError, ValueError, RecursionError, subprocess.SubprocessError)
 
