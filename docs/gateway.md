@@ -27,9 +27,38 @@ The frame caches up to 60 previews or 64 MiB after viewing them. Offline playbac
 
 ## Proxmox
 
-The helper script installs the gateway in a dedicated Debian 12 or 13 LXC. Copy this repository to the Proxmox host and run `bash deploy/proxmox-create.sh` as root. Select the local Debian template, container storage and LAN bridge. The script creates an unprivileged 1-core container with 512 MiB RAM and 4 GiB disk.
+### Install, adopt or upgrade the full gateway
 
-Once the container is running, run `pct enter CTID` on the host and then `zoomme-configure` inside the container. Enter the LAN address, the Immich endpoint and album details. The systemd service listens on port 8787. Use a fixed DHCP reservation for the gateway and avoid forwarding port 8787 from the Internet.
+Run `deploy/zoomme-deploy` as root **on the Proxmox node that owns the CT**, using a trusted checkout of the installer. It doesn't create the CT or install OS packages. Use a dedicated, unprivileged Debian 12/13 LXC with a local root filesystem (no additional mount points), systemd, a reserved RFC1918 IPv4 address, and sufficient space for the staged code, a protected backup and SQLite recovery. In a new CT, with external ingress blocked, install `python3 python3-pil nginx openssl ca-certificates iproute2` using APT; the standard Debian utilities (`install`, `cp`, `getent`, `runuser`, `useradd`, `groupadd`, `usermod`) must be available. The host needs Python 3, `pct` and `pveversion`. `bash deploy/proxmox-create.sh --empty` can provision a separate `zoomme-gateway-test` CT (one core, 512 MiB RAM, 4 GiB disk). Don't reuse the production hostname on the same DHCP/DNS network.
+
+**Create the public bundle** from the trusted release checkout, with no secrets or Android artifacts. Run `tar --format=ustar -czf /path/to/zoomme-gateway.tar.gz $(deploy/zoomme-deploy files)` with GNU tar from the checkout root. On macOS use GNU tar (`gtar`), or disable AppleDouble metadata with `COPYFILE_DISABLE=1` when using the system tar. Transfer the bundle to the host as a root-owned regular file with no group/other write permission. Obtain its expected SHA-256 separately from the trusted release operator; don't treat a checksum delivered by an untrusted artifact source as proof of authenticity. This format is deliberately limited to the exact listed files and a 256 KiB compressed/2 MiB expanded release. Bundles for `upgrade` must be backward-compatible with the current gateway's state and must not run a data migration.
+
+**Fresh CT inputs.** Place all seven files below into `/root/zoomme-bootstrap/` in the CT (`root:root`, `0700` directory, `0600` files). Use synthetic credentials and trust for a test CT. Do not copy the production signer or leaf key into a lab. Files are supplied separately via a controlled transfer; do not put their contents in shell commands, deployment logs or the public bundle.
+
+| File | Contents |
+| --- | --- |
+| `config.json` | [Gateway config](../gateway/config.example.json) with `immich_url`, `album`, `immich_api_key` and a random `frame_token` (at least 24 printable ASCII characters; the existing interactive configurator generates 32 hex characters). |
+| `panel.json` | E.g. `{"authority":"zoomme-test.home.arpa","allow":["192.168.10.109/32","192.168.40.0/24"]}` with your actual dedicated DNS/SAN and explicit trusted admin IPv4 CIDRs. Include the CT's exact IP (`/32`) for its local health probe. Omit `:443`; add `:port` for another HTTPS port. |
+| `signer-key.pem` | RSA management private key corresponding to the public key embedded in the intended launcher. |
+| `trusted.pem` | The exact embedded management public key in PEM. Verify the fingerprint independently against the installed launcher as described in [remote management](remote-management.md#enable-the-gateway-settings-signer). |
+| `tls-key.pem` | Unencrypted private key for the dedicated HTTPS leaf, not the CA key. |
+| `fullchain.pem` | Leaf followed by the required intermediate certificates; explicit exact DNS SAN for the panel authority. |
+| `ca.pem` | The trusted HTTPS root (or trust bundle) for health verification. Install the trusted CA on admin clients as well. |
+
+**Apply from the node.** Independently verify the test CT's node, ID, hostname, reserved IPv4 and `/etc/machine-id` before setting `NODE`, `IP`, `MACHINE_ID`, `BUNDLE` and `DIGEST`. For CT 109, keep the hostname `zoomme-gateway-test` in both Proxmox and Debian:
+
+```sh
+deploy/zoomme-deploy install --node "$NODE" --ctid 109 --ct-hostname zoomme-gateway-test \
+  --ip "$IP" --machine-id "$MACHINE_ID" --bundle "$BUNDLE" --sha256 "$DIGEST" --dry-run
+# Repeat the same command without --dry-run to apply.
+```
+
+- `install` requires an empty dedicated CT (OS packages and the bootstrap directory are not a gateway installation). It creates the documented service accounts, files and LAN-only HTTPS listener; removes only the Debian default-enabled nginx site, and enables the four services. A fresh-install nginx drop-in retries a failed start after five seconds, allowing for delayed DHCP; the configured IP must still be a fixed reservation (or a static address). Adoption leaves the existing nginx boot policy unchanged. Keep the externally managed ingress guard active until verification succeeds. Store the bootstrap inputs securely, then remove the extra in-CT bootstrap copy after commissioning and making a protected recovery copy. The frame still uses `http://GATEWAY_LAN_IP:8787` with its bearer token.
+- `adopt` targets a healthy **full** manual deployment (all four services enabled, regular service files and both frame drop-in settings as documented below, standard state paths, private static nginx TLS paths). Put the panel's public trust anchor in `/etc/zoomme-settings/deploy-ca.pem` as root, and allow only the CT's exact IP for the local probe if it is not already allowed. Use the same command syntax with `adopt`. Adoption takes a maintenance backup and records the existing installation; it doesn't replace code, TLS identities, the nginx configuration, credentials or state. If release files differ, the journal calls the existing installation `adopted-manual`. An incomplete legacy gateway is not automatically converted.
+- `upgrade` targets a managed installation, takes a consistent backup and replaces only the allowlisted code, panel assets, legacy configuration helper and three service unit files. It does not replace drop-ins or nginx configuration. An exact match of the verified release and working runtime is a no-op. The default expected hostname is `zoomme-gateway`; keep `--ct-hostname zoomme-gateway-test` for every operation on CT 109.
+- Dry-run verifies target, archive, applicable input files, operation and space, without writing deployment files or making live HTTP requests. It does not guarantee that nginx or systemd will start or that the live TLS/API checks will pass. Use [maintenance and recovery](remote-management.md#gateway-deployment-maintenance-and-recovery) for the ingress guard, test and rollback procedure.
+
+For the legacy frame-only setup, `bash deploy/proxmox-create.sh` without `--empty` still installs the old minimal service; run `zoomme-configure` in that CT. Do not run that interactive helper on a managed installation just to upgrade it: doing so replaces its frame token. Do not forward port 8787 from the Internet.
 
 ## LAN settings panel (HTTPS)
 
