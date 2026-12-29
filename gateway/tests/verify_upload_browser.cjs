@@ -61,6 +61,25 @@ function deliver(method, route, photo) {
     const original = await list(page);
     assert.equal(original.length, 2);
     assert.notEqual(original[0].id, original[1].id);
+    const previews = page.getByRole('button', {name: /^Podgląd:/});
+    const preview = page.locator('#photo-preview');
+    for (const [index, channel] of [[0, 2], [1, 0]]) {
+      const loaded = page.waitForResponse(response => response.url().endsWith('/api/uploads/' + original[index].id));
+      await previews.nth(index).click();
+      assert.equal((await loaded).status(), 200);
+      const photo = preview.locator('img');
+      await photo.waitFor();
+      const pixel = await photo.evaluate(image => {
+        const canvas = document.createElement('canvas');
+        const context = canvas.getContext('2d');
+        context.drawImage(image, 0, 0);
+        return Array.from(context.getImageData(0, 0, 1, 1).data);
+      });
+      assert.ok(pixel[channel] > 240);
+      await page.keyboard.press('Escape');
+      await preview.waitFor({state: 'hidden'});
+      assert.ok(await previews.nth(index).evaluate(button => button === document.activeElement));
+    }
     await page.screenshot({path: path.join(output, 'zm03-desktop.png'), fullPage: true});
 
     const long = file('Długie-żółte-zdjęcie-'.repeat(8) + '.png', blue.buffer);
@@ -76,6 +95,12 @@ function deliver(method, route, photo) {
     assert.equal(await mobile.locator('#upload-files').evaluate(e => e.files.length), 2);
     assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth), 390);
     await mobile.screenshot({path: path.join(output, 'zm03-mobile.png'), fullPage: true});
+    await mobile.getByRole('button', {name: /^Podgląd:/}).first().click();
+    const mobilePreview = mobile.locator('#photo-preview');
+    await mobilePreview.locator('img').waitFor();
+    assert.ok((await mobilePreview.boundingBox()).width <= 390);
+    await mobilePreview.getByRole('button', {name: 'Zamknij'}).click();
+    await mobilePreview.waitFor({state: 'hidden'});
     await mobile.close();
 
     // Same filename as two existing rows, but different bytes. Deliver exactly the
@@ -116,12 +141,14 @@ function deliver(method, route, photo) {
     assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Usuń: Święta.png');
     assert.ok((await list(page)).some(p => p.id === original[0].id));
 
+    await previews.first().click();
+    await preview.locator('img').waitFor();
     await page.route('**/api/uploads/*', async route => {
       assert.equal(new URL(route.request().url()).pathname, `/api/uploads/${original[0].id}`);
       assert.equal(await deliver('DELETE', `/api/uploads/${original[0].id}`), 200);
       await route.abort('failed');
     });
-    await remove.press('Enter');
+    await preview.getByRole('button', {name: 'Usuń…', exact: true}).click();
     await page.getByRole('button', {name: 'Usuń zdjęcie', exact: true}).press('Space');
     await text(page, '#delete-result', 'Nie znamy wyniku usunięcia');
     await page.unroute('**/api/uploads/*');

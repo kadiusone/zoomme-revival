@@ -14,6 +14,11 @@
   const libraryState = document.getElementById('library-state');
   const refresh = document.getElementById('upload-refresh');
   const dialog = document.getElementById('upload-confirm');
+  const previewDialog = document.getElementById('photo-preview');
+  const previewName = document.getElementById('preview-name');
+  const previewStatus = document.getElementById('preview-status');
+  const previewPhoto = document.getElementById('preview-photo');
+  const previewRemove = document.getElementById('preview-remove');
   const deleteResult = document.getElementById('delete-result');
   const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
   const MiB = 1048576;
@@ -35,6 +40,8 @@
   };
   let records = [], rows = [], pendingSelection = [], batchError = '', sending = false;
   let readable = false, generation = 0, deleting = false, selectedDelete, uncertainDelete;
+
+  let activePreview;
 
   function node(tag, text, parent) {
     const el = document.createElement(tag);
@@ -66,6 +73,7 @@
       || !pendingSelection.some(f => !fileError(f));
     input.disabled = sending;
     for (const control of library.querySelectorAll('button')) control.disabled = !readable || deleting;
+    previewRemove.disabled = !readable || deleting || !records.some(record => record.id === activePreview?.record.id);
     for (const row of rows) row.action.disabled = sending || deleting;
   }
   function pick() {
@@ -187,6 +195,49 @@
     if (announce) live.textContent = summary.textContent;
   }
 
+  async function showPreview(record, opener) {
+    if (!readable || deleting) return;
+    const current = {record, opener};
+    activePreview = current;
+    previewName.textContent = record.name;
+    previewPhoto.alt = record.name;
+    previewStatus.textContent = 'Wczytywanie zdjęcia…';
+    previewStatus.hidden = false;
+    previewDialog.returnValue = 'close';
+    tune();
+    previewDialog.showModal();
+
+    try {
+      const response = await fetch(`${api}/${record.id}`, {headers: marker, signal: AbortSignal.timeout(15000)});
+      if (activePreview !== current || !previewDialog.open) return;
+      if (response.status === 404) {
+        previewStatus.textContent = 'Zdjęcia nie ma już w bibliotece.';
+        previewRemove.disabled = true;
+        return;
+      }
+      if (!response.ok || response.headers.get('Content-Type') !== 'image/jpeg') throw new Error();
+      const image = await response.blob();
+      if (activePreview !== current || !previewDialog.open) return;
+      current.url = URL.createObjectURL(image);
+      previewPhoto.src = current.url;
+      await previewPhoto.decode();
+      if (activePreview !== current || !previewDialog.open) return;
+      previewStatus.hidden = true;
+      previewPhoto.hidden = false;
+    } catch {
+      if (activePreview !== current || !previewDialog.open) return;
+      previewStatus.textContent = 'Nie udało się wczytać podglądu. Zamknij okno i spróbuj ponownie.';
+    }
+  }
+
+  function confirmDelete(record, remove) {
+    if (!readable || deleting || !records.some(photo => photo.id === record.id)) return;
+    selectedDelete = {record, remove};
+    dialog.returnValue = 'cancel';
+    document.getElementById('delete-name').textContent = record.name;
+    dialog.showModal();
+  }
+
   function renderLibrary() {
     library.replaceChildren();
     for (const record of records) {
@@ -194,13 +245,11 @@
       const detail = node('div', null, li);
       node('strong', record.name, detail);
       node('div', bytes(record.size), detail).className = 'hint';
-      const remove = button('Usuń', li, () => {
-        if (!readable || deleting) return;
-        selectedDelete = {record, remove};
-        dialog.returnValue = 'cancel';
-        document.getElementById('delete-name').textContent = record.name;
-        dialog.showModal();
-      });
+      const actions = node('div', null, li);
+      actions.className = 'library-actions';
+      const preview = button('Podgląd', actions, () => void showPreview(record, preview));
+      preview.setAttribute('aria-label', `Podgląd: ${record.name}`);
+      const remove = button('Usuń', actions, () => confirmDelete(record, remove));
       remove.setAttribute('aria-label', `Usuń: ${record.name}`);
     }
     tune();
@@ -307,6 +356,16 @@
     void transmit(batch);
   });
   refresh.addEventListener('click', () => readLibrary());
+  previewDialog.addEventListener('close', () => {
+    const {record, opener, url} = activePreview;
+    activePreview = null;
+    previewPhoto.hidden = true;
+    previewPhoto.removeAttribute('src');
+    if (url) URL.revokeObjectURL(url);
+    const focus = opener.isConnected && !opener.disabled ? opener : document.getElementById('library-title');
+    focus.focus();
+    if (previewDialog.returnValue === 'delete') confirmDelete(record, focus);
+  });
   dialog.addEventListener('close', () => {
     const chosen = selectedDelete;
     selectedDelete = null;

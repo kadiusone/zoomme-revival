@@ -45,7 +45,7 @@ def handler(store, authority):
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('Referrer-Policy', 'no-referrer')
-            self.send_header('Content-Security-Policy', "default-src 'self'; base-uri 'none'; "
+            self.send_header('Content-Security-Policy', "default-src 'self'; img-src 'self' blob:; base-uri 'none'; "
                              "frame-ancestors 'none'; form-action 'none'; object-src 'none'")
             if code == 405:
                 self.send_header('Allow', 'GET, POST' if self.path == API else 'GET')

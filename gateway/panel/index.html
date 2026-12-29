@@ -52,6 +52,14 @@
 <p class="sr" id="upload-live" role="status" aria-atomic="true"></p>
 </section>
 </main>
+<dialog id="photo-preview" aria-labelledby="preview-name">
+<h2 id="preview-name"></h2>
+<div class="preview-image">
+<p id="preview-status" role="status"></p>
+<img id="preview-photo" hidden>
+</div>
+<form method="dialog" class="photo-actions"><button value="close" autofocus>Zamknij</button><button id="preview-remove" value="delete" class="photo-danger">Usuń…</button></form>
+</dialog>
 <dialog id="upload-confirm" aria-labelledby="delete-title" aria-describedby="delete-detail">
 <h2 id="delete-title">Usunąć zdjęcie z panelu?</h2><p id="delete-name"></p>
 <p id="delete-detail">Usuniemy podgląd z katalogu. Nie zmienimy albumu Immich. Ramka offline może nadal pokazywać wcześniej pobraną kopię.</p>

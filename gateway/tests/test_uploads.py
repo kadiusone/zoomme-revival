@@ -86,6 +86,21 @@ class UploadTests(unittest.TestCase):
                 self.assertEqual(get({'Host': host}), 403)
                 self.assertEqual(get({**base, 'Origin': 'https://other.example.test'}), 403)
                 self.assertEqual(get({**base, 'Host': 'other.example.test'}), 403)
+                original = picture()
+                photo, = catalog.upload([item(original)], io.BytesIO(original))
+                photo_id = photo['id']
+                route = '/api/uploads/' + photo_id
+                code, jpeg, headers = exchange(UnixClient(sock), 'GET', route, base)
+                self.assertEqual(code, 200)
+                self.assertEqual(jpeg, catalog.read(photo_id))
+                self.assertEqual(headers['Content-Type'], 'image/jpeg')
+                self.assertEqual(headers['Cache-Control'], 'no-store')
+                self.assertEqual(headers['X-Content-Type-Options'], 'nosniff')
+                self.assertEqual(exchange(UnixClient(sock), 'GET', route, {'Host': host})[0], 403)
+                self.assertEqual(exchange(UnixClient(sock), 'GET', route, {**base, 'Sec-Fetch-Site': 'cross-site'})[0], 403)
+                self.assertEqual(exchange(UnixClient(sock), 'GET', route, {**base, 'Origin': 'https://other.example.test'})[0], 403)
+                self.assertEqual(exchange(UnixClient(sock), 'DELETE', route, {**base, 'Origin': 'https://' + host})[0], 200)
+                self.assertEqual(exchange(UnixClient(sock), 'GET', route, base)[0], 404)
             finally:
                 server.shutdown()
 

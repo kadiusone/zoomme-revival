@@ -32,10 +32,10 @@ def upload_handler(catalog, authority):
             values = self.headers.get_all(name, [])
             return values[0] if len(values) == 1 else None
 
-        def respond(self, code, payload, allow=None):
-            raw = json.dumps(payload).encode()
+        def respond(self, code, payload, allow=None, kind='application/json'):
+            raw = json.dumps(payload).encode() if kind == 'application/json' else payload
             self.send_response(code)
-            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Type', kind)
             self.send_header('Content-Length', str(len(raw)))
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
@@ -62,7 +62,7 @@ def upload_handler(catalog, authority):
                     or (origin != ['https://' + authority] and (origin or self.command != 'GET'))):
                 return self.respond(403, {'error': 'access_denied'})
             item = ITEM.fullmatch(self.path)
-            allow = 'GET, POST' if self.path == API else 'DELETE' if item else None
+            allow = 'GET, POST' if self.path == API else 'GET, DELETE' if item else None
             if allow is None:
                 return self.respond(404, {'error': 'not_found'})
             if self.command not in allow.split(', '):
@@ -84,7 +84,13 @@ def upload_handler(catalog, authority):
                     self.respond(200, {'removed': item[1]})
                 else:
                     catalog.recover_if_needed()
-                    self.respond(200, {'photos': catalog.entries()})
+                    if item:
+                        jpeg = catalog.read(item[1])
+                        if jpeg is None:
+                            raise UploadError(404, 'not_found')
+                        self.respond(200, jpeg, kind='image/jpeg')
+                    else:
+                        self.respond(200, {'photos': catalog.entries()})
             except UploadError as exc:
                 self.respond(exc.status, {'error': exc.code})
             except (OSError, sqlite3.Error) as exc:
