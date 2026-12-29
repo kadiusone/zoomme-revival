@@ -507,6 +507,7 @@ def start(opts, name, fresh=False):
     run('nginx', '-t')
     if fresh:
         system('enable', *UNITS)
+    system('daemon-reload')
     atomic(CHECKING, b'', 0o600)
     try:
         system('start', *UNITS[:-1])

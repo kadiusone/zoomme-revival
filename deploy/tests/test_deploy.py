@@ -145,17 +145,46 @@ class RolloutTest(unittest.TestCase):
 
     def test_failed_upgrade_restores_only_code_and_retains_newer_writes(self):
         d = self.deploy
-        def start(*args, **kwargs):
-            if self.code.read_bytes() == b'new code':
+        d.SYSTEMD = self.root / 'systemd'
+        d.CHECKING = self.root / 'checking-in-run'
+        unit = d.SYSTEMD / 'zoomme-gateway.service'
+        unit.parent.mkdir()
+        original = (SCRIPT.parent / unit.name).read_bytes()
+        unit.write_bytes(original)
+        d.FILES[unit.name] = unit
+        files = {'server.py': b'new code', unit.name: original.replace(b'--port 8787', b'--port 8877')}
+        loaded = running = None
+        starts = []
+
+        def system(*args):
+            nonlocal loaded, running
+            if args == ('daemon-reload',):
+                loaded = unit.read_bytes()
+            elif args[0] == 'start' and unit.name in args[1:]:
+                running = loaded
+                starts.append(running)
+                self.assertTrue(d.CHECKING.exists())
+                guard = unit.parent / (unit.name + '.d') / '99-zoomme-deploy-guard.conf'
+                self.assertIn(str(d.CHECKING), guard.read_text())
+
+        def check_runtime(*args, **kwargs):
+            if b'--port 8787' not in running:
                 self.settings.write_bytes(b'revision 11')
                 with connection(self.db) as conn:
                     conn.execute("INSERT INTO photos VALUES ('new-uuid')")
-                raise d.Refused('forced failed API check')
-        with patch.object(d, 'start', start), patch.object(d, 'stop'), patch.object(d, 'guard'):
-            with self.assertRaisesRegex(d.Refused, 'forced failed API check'):
-                d.transaction(self.opts, {'server.py': b'new code'}, {'current': 'prior'}, 'panel.test', self.paths, None)
+                raise d.Refused('frame API unreachable on port 8787')
+
+        real = d.run
+        def run(*args, **kw):
+            return None if args[0] == 'nginx' else real(*args, **kw)
+        with patch.object(d, 'system', system), patch.object(d, 'run', run), \
+             patch.object(d, 'check_runtime', check_runtime), patch.object(d, 'wait_for', lambda probe, _: probe()):
+            with self.assertRaisesRegex(d.Refused, 'frame API unreachable on port 8787'):
+                d.transaction(self.opts, files, {'current': 'prior'}, 'panel.test', [*self.paths, unit], None)
+        self.assertEqual(starts, [files[unit.name], original])
         self.assertEqual(self.state()['current'], 'prior')
         self.assertEqual(self.state()['phase'], 'ready')
+        self.assertEqual(unit.read_bytes(), original)
         self.assertEqual(self.code.read_bytes(), b'old code')
         self.assertEqual(self.settings.read_bytes(), b'revision 11')
         saved = d.DEPLOY / self.state()['backup'] / 'previous' / self.db.relative_to('/')
