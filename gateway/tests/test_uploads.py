@@ -86,7 +86,7 @@ class UploadTests(unittest.TestCase):
                 self.assertEqual(get({'Host': host}), 403)
                 self.assertEqual(get({**base, 'Origin': 'https://other.example.test'}), 403)
                 self.assertEqual(get({**base, 'Host': 'other.example.test'}), 403)
-                original = picture()
+                original = picture(size=(1024, 600))
                 photo, = catalog.upload([item(original)], io.BytesIO(original))
                 photo_id = photo['id']
                 route = '/api/uploads/' + photo_id
@@ -96,6 +96,15 @@ class UploadTests(unittest.TestCase):
                 self.assertEqual(headers['Content-Type'], 'image/jpeg')
                 self.assertEqual(headers['Cache-Control'], 'no-store')
                 self.assertEqual(headers['X-Content-Type-Options'], 'nosniff')
+                thumb_route = route + '?size=thumbnail'
+                status, small, thumb_headers = exchange(UnixClient(sock), 'GET', thumb_route, base)
+                self.assertEqual((status, thumb_headers['Content-Type']), (200, 'image/jpeg'))
+                self.assertLess(len(small), len(jpeg))
+                with Image.open(io.BytesIO(small)) as decoded:
+                    self.assertEqual(decoded.size, (192, 113))
+                self.assertEqual(exchange(UnixClient(sock), 'GET', thumb_route, {'Host': host})[0], 403)
+                self.assertEqual(exchange(UnixClient(sock), 'GET', route + '?other=yes', base)[0], 404)
+                self.assertEqual(exchange(UnixClient(sock), 'DELETE', thumb_route, {**base, 'Origin': 'https://' + host})[0], 405)
                 self.assertEqual(exchange(UnixClient(sock), 'GET', route, {'Host': host})[0], 403)
                 self.assertEqual(exchange(UnixClient(sock), 'GET', route, {**base, 'Sec-Fetch-Site': 'cross-site'})[0], 403)
                 self.assertEqual(exchange(UnixClient(sock), 'GET', route, {**base, 'Origin': 'https://other.example.test'})[0], 403)

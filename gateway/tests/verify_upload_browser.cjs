@@ -64,6 +64,10 @@ function deliver(method, route, photo) {
     const previews = page.getByRole('button', {name: /^Podgląd:/});
     const preview = page.locator('#photo-preview');
     for (const [index, channel] of [[0, 2], [1, 0]]) {
+      const small = previews.nth(index).locator('img');
+      await previews.nth(index).scrollIntoViewIfNeeded();
+      await small.waitFor();
+      assert.ok(await small.evaluate(image => image.naturalWidth > 0 && image.naturalWidth <= 192));
       const loaded = page.waitForResponse(response => response.url().endsWith('/api/uploads/' + original[index].id));
       await previews.nth(index).click();
       assert.equal((await loaded).status(), 200);
@@ -144,6 +148,7 @@ function deliver(method, route, photo) {
     await previews.first().click();
     await preview.locator('img').waitFor();
     await page.route('**/api/uploads/*', async route => {
+      if (route.request().method() !== 'DELETE') return route.continue();
       assert.equal(new URL(route.request().url()).pathname, `/api/uploads/${original[0].id}`);
       assert.equal(await deliver('DELETE', `/api/uploads/${original[0].id}`), 200);
       await route.abort('failed');

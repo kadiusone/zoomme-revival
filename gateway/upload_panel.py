@@ -2,6 +2,7 @@
 """Private Unix-socket admin service for the LAN photo panel (no signer)."""
 import argparse
 from http.server import BaseHTTPRequestHandler
+import io
 import json
 import logging
 import os
@@ -12,11 +13,22 @@ import sqlite3
 import threading
 import time
 
+from PIL import Image
+
 from uploads import (BATCH_MAX, CONTENT_TYPE, MANIFEST_MAX, UploadCatalog, UploadError,
                      batch_plan, chunks)
 
 API = '/api/uploads'
 ITEM = re.compile(API + r'/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})')
+
+
+def thumbnail(jpeg):
+    size = (192, 144)
+    with Image.open(io.BytesIO(jpeg), formats=['JPEG']) as image, io.BytesIO() as output:
+        image.draft('RGB', size)
+        image.thumbnail(size)
+        image.save(output, 'JPEG', quality=82)
+        return output.getvalue()
 
 
 def upload_handler(catalog, authority):
@@ -61,8 +73,12 @@ def upload_handler(catalog, authority):
                     or (sites and sites != ['same-origin'])
                     or (origin != ['https://' + authority] and (origin or self.command != 'GET'))):
                 return self.respond(403, {'error': 'access_denied'})
-            item = ITEM.fullmatch(self.path)
-            allow = 'GET, POST' if self.path == API else 'GET, DELETE' if item else None
+            path, separator, query = self.path.partition('?')
+            item = ITEM.fullmatch(path)
+            small = bool(item and query == 'size=thumbnail')
+            if separator and not small:
+                return self.respond(404, {'error': 'not_found'})
+            allow = 'GET' if small else 'GET, POST' if path == API else 'GET, DELETE' if item else None
             if allow is None:
                 return self.respond(404, {'error': 'not_found'})
             if self.command not in allow.split(', '):
@@ -88,7 +104,7 @@ def upload_handler(catalog, authority):
                         jpeg = catalog.read(item[1])
                         if jpeg is None:
                             raise UploadError(404, 'not_found')
-                        self.respond(200, jpeg, kind='image/jpeg')
+                        self.respond(200, thumbnail(jpeg) if small else jpeg, kind='image/jpeg')
                     else:
                         self.respond(200, {'photos': catalog.entries()})
             except UploadError as exc:

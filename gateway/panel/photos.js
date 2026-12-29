@@ -238,18 +238,57 @@
     dialog.showModal();
   }
 
+  async function loadThumbnail(control) {
+    const image = control.querySelector('img');
+    const status = control.querySelector('span');
+    let url;
+    try {
+      const response = await fetch(`${api}/${control.dataset.photoId}?size=thumbnail`, {
+        headers: marker, signal: AbortSignal.timeout(15000)
+      });
+      if (!response.ok || response.headers.get('Content-Type') !== 'image/jpeg') throw new Error();
+      const blob = await response.blob();
+      if (!control.isConnected) return;
+      url = URL.createObjectURL(blob);
+      image.src = url;
+      await image.decode();
+      image.hidden = false;
+      status.hidden = true;
+    } catch {
+      image.removeAttribute('src');
+      status.textContent = 'Brak miniatury';
+    } finally {
+      if (url) URL.revokeObjectURL(url);
+    }
+  }
+
+  const thumbnails = new IntersectionObserver(entries => {
+    for (const {isIntersecting, target} of entries) {
+      if (!isIntersecting || !target.isConnected) continue;
+      thumbnails.unobserve(target);
+      void loadThumbnail(target);
+    }
+  }, {rootMargin: '160px'});
+
   function renderLibrary() {
+    thumbnails.disconnect();
     library.replaceChildren();
     for (const record of records) {
       const li = node('li', null, library);
+      const preview = button(null, li, () => void showPreview(record, preview));
+      preview.className = 'photo-thumbnail';
+      preview.dataset.photoId = record.id;
+      preview.setAttribute('aria-label', `Podgląd: ${record.name}`);
+      const image = node('img', null, preview);
+      image.alt = '';
+      image.hidden = true;
+      const status = node('span', 'Wczytywanie…', preview);
+      status.setAttribute('aria-hidden', 'true');
+      thumbnails.observe(preview);
       const detail = node('div', null, li);
       node('strong', record.name, detail);
       node('div', bytes(record.size), detail).className = 'hint';
-      const actions = node('div', null, li);
-      actions.className = 'library-actions';
-      const preview = button('Podgląd', actions, () => void showPreview(record, preview));
-      preview.setAttribute('aria-label', `Podgląd: ${record.name}`);
-      const remove = button('Usuń', actions, () => confirmDelete(record, remove));
+      const remove = button('Usuń', li, () => confirmDelete(record, remove));
       remove.setAttribute('aria-label', `Usuń: ${record.name}`);
     }
     tune();
