@@ -28,6 +28,7 @@ import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.HashSet;
@@ -63,6 +64,7 @@ public final class MainActivity extends Activity {
     private boolean fitRemotePhoto;
     private FrameLayout photoRoot;
     private LinearLayout homePanel;
+    private HomeDashboardView dashboardView;
     private boolean photoNavigationHidden;
     private boolean nightMode;
     private boolean scheduleDialogOpen;
@@ -746,7 +748,7 @@ public final class MainActivity extends Activity {
         panel.setClickable(true);
 
         LinearLayout header = horizontal();
-        header.addView(text("Home Assistant", 30, TEXT, true), new LinearLayout.LayoutParams(0, -2, 1));
+        header.addView(text("Home Assistant", 24, TEXT, true), new LinearLayout.LayoutParams(0, -2, 1.25f));
         panelButton(header, "Harmonogram", new Runnable() {
             public void run() {
                 showScreenSchedule();
@@ -782,27 +784,80 @@ public final class MainActivity extends Activity {
         final GatewayClient client = gateway;
         worker.execute(new Runnable() {
             public void run() {
-                JSONArray response;
+                JSONObject views = null;
+                JSONArray tiles = null;
+                JSONArray rooms = null;
                 try {
-                    response = client.homePanel();
-                } catch (Exception e) {
-                    response = null;
+                    views = client.homeViews();
+                    if (views == null) tiles = client.homeDashboard();
+                    if (views == null && tiles == null) rooms = client.homePanel();
+                } catch (Exception ignored) {
+                    // The status below is also used when the configured dashboard is unavailable.
                 }
-                final JSONArray rooms = response;
+                final JSONObject dashboardViews = views;
+                final JSONArray dashboardTiles = tiles;
+                final JSONArray roomReadings = rooms;
                 handler.post(new Runnable() {
                     public void run() {
-                        if (homePanel != panel) {
-                            return;
-                        }
-                        if (rooms == null || rooms.length() == 0) {
-                            status.setText("Dane z Home Assistant są chwilowo niedostępne.");
+                        if (homePanel != panel) return;
+                        if (dashboardViews != null) {
+                            cards.removeAllViews();
+                            dashboardView = new HomeDashboardView(MainActivity.this, dashboardViews,
+                                client, handler, worker, () -> resetPanelIdle());
+                            cards.addView(dashboardView, new LinearLayout.LayoutParams(-1, -1));
+                        } else if (dashboardTiles != null && dashboardTiles.length() > 0) {
+                            showHomeTiles(cards, dashboardTiles);
+                        } else if (roomReadings != null && roomReadings.length() > 0) {
+                            showHomeRooms(cards, roomReadings);
+                        } else if (dashboardTiles != null) {
+                            status.setText("Dashboard Ramka nie ma obsługiwanych kafelków.");
                         } else {
-                            showHomeRooms(cards, rooms);
+                            status.setText("Dane z Home Assistant są chwilowo niedostępne.");
                         }
                     }
                 });
             }
         });
+    }
+
+    private void showHomeTiles(LinearLayout cards, JSONArray tiles) {
+        cards.removeAllViews();
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        cards.addView(scroll, new LinearLayout.LayoutParams(-1, -1));
+        LinearLayout grid = vertical();
+        scroll.addView(grid, new ScrollView.LayoutParams(-1, -2));
+
+        for (int i = 0; i < tiles.length(); i += 2) {
+            LinearLayout row = horizontal();
+            LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(-1, dp(115));
+            rowParams.topMargin = dp(12);
+            grid.addView(row, rowParams);
+            for (int j = i; j < Math.min(i + 2, tiles.length()); j++) {
+                JSONObject tile = tiles.optJSONObject(j);
+                if (tile == null) continue;
+                LinearLayout card = vertical();
+                card.setGravity(Gravity.CENTER_VERTICAL);
+                card.setPadding(dp(18), dp(6), dp(18), dp(6));
+                card.setBackgroundDrawable(shape(PANEL, EDGE, 14));
+                TextView name = text(tile.optString("label"), 20, TEXT, true);
+                name.setMaxLines(2);
+                card.addView(name);
+                String value = tile.optString("value");
+                String unit = tile.optString("unit");
+                if ("unknown".equals(value) || "unavailable".equals(value)) {
+                    value = "—";
+                    unit = "";
+                }
+                TextView reading = text(unit.isEmpty() ? value : value + " " + unit, 32, MINT, true);
+                reading.setSingleLine(true);
+                reading.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                card.addView(reading);
+                LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -1, 1);
+                if (j > i) params.leftMargin = dp(12);
+                row.addView(card, params);
+            }
+        }
     }
 
     private void panelButton(LinearLayout header, String label, final Runnable task) {
@@ -814,7 +869,7 @@ public final class MainActivity extends Activity {
                 task.run();
             }
         });
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(160), dp(44));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(44), 1);
         params.leftMargin = dp(10);
         header.addView(button, params);
     }
@@ -854,7 +909,8 @@ public final class MainActivity extends Activity {
 
     private void resetPanelIdle() {
         handler.removeCallbacks(returnToSlideshow);
-        if (!scheduleDialogOpen && !updateDialogOpen) {
+        if (homePanel != null && !scheduleDialogOpen && !updateDialogOpen
+                && (dashboardView == null || !dashboardView.showingGraph())) {
             handler.postDelayed(returnToSlideshow, 1000L * prefs().getInt("panel_idle_seconds", 30));
         }
     }
@@ -866,6 +922,10 @@ public final class MainActivity extends Activity {
         handler.removeCallbacks(returnToSlideshow);
         photoRoot.removeView(homePanel);
         homePanel = null;
+        if (dashboardView != null) {
+            dashboardView.dispose();
+            dashboardView = null;
+        }
         setPhotoControlsVisible(showControls);
         if (!loading) {
             scheduleAdvance();

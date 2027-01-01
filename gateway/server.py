@@ -2,11 +2,13 @@
 """Read-only, album-scoped Immich gateway for the legacy photo frame."""
 import argparse
 from contextlib import nullcontext
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 from http.client import HTTPException
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -16,7 +18,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from settings_store import publication_lock
@@ -33,7 +35,15 @@ MANAGEMENT_FILES = {
     '/v1/manage/settings': 'settings.json',
     '/v1/manage/release': 'release.json',
 }
+SENSOR_ENTITY = re.compile(r'(?:sensor|binary_sensor)\.[a-z0-9_]{1,120}')
+LIGHT_ENTITY = re.compile(r'light\.[a-z0-9_]{1,120}')
+VIEW_PATH = re.compile(r'[a-zA-Z0-9_-]{1,64}')
+LIGHT_ACTIONS = {'toggle', 'turn_on', 'turn_off'}
 APK_ROUTE = re.compile(r'/v1/manage/apk/([0-9a-f]{64}\.apk)')
+
+
+def bounded_int(value, default, minimum, maximum):
+    return min(maximum, max(minimum, value)) if type(value) is int else default
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -251,11 +261,209 @@ class ImmichGateway:
             raise ValueError('Unsupported image format')
         return data, content_type
 
-    def home_panel(self):
+    def home_address(self):
         address = self.home['url'].rstrip('/')
         url = urlsplit(address)
         if url.scheme != 'https' or not url.hostname or url.username or url.password or url.query or url.fragment:
             raise ValueError('Invalid Home Assistant URL')
+        return address
+
+    def home_websocket(self, command, timeout=1):
+        # Optional dependency for deployments using the dashboard integration.
+        try:
+            from websockets.exceptions import WebSocketException
+            from websockets.sync.client import connect
+        except ImportError as exc:
+            raise OSError('Dashboard support requires python3-websockets') from exc
+
+        address = urlsplit(self.home_address())
+        websocket_url = urlunsplit(('wss', address.netloc, address.path + '/api/websocket', '', ''))
+        try:
+            with connect(websocket_url, open_timeout=2, close_timeout=0.25, max_size=1048576,
+                         proxy=None) as connection:
+                if json.loads(connection.recv(timeout=1)).get('type') != 'auth_required':
+                    raise ValueError('Unexpected Home Assistant greeting')
+                connection.send(json.dumps({'type': 'auth', 'access_token': self.home['token']}))
+                if json.loads(connection.recv(timeout=1)).get('type') != 'auth_ok':
+                    raise ValueError('Home Assistant rejected the gateway credential')
+                connection.send(json.dumps({'id': 1, **command}))
+                reply = json.loads(connection.recv(timeout=timeout))
+                if reply.get('id') != 1 or reply.get('success') is not True:
+                    raise ValueError('Home Assistant request failed')
+        except WebSocketException as exc:
+            raise OSError('Unable to read the Home Assistant dashboard') from exc
+
+        return reply['result']
+
+    def dashboard_config(self):
+        return self.home_websocket({'type': 'lovelace/config', 'url_path': self.home['dashboard']['path']})
+
+    def home_dashboard(self):
+        config = self.home['dashboard']
+        view = next((view for view in self.dashboard_config()['views'] if view.get('path') == config['view']), None)
+        if view is None:
+            raise ValueError('Configured Home Assistant view unavailable')
+        return self.home_tiles(view, config['entities'])
+
+    def home_tiles(self, view, entities):
+        allowed = {entity for entity in entities if re.fullmatch(r'(?:sensor|binary_sensor)\.[a-z0-9_]+', entity)}
+        cards = list(view.get('cards', []))
+        for section in view.get('sections', []):
+            cards.extend(section.get('cards', []))
+        selected = [(card['entity'], str(card.get('name') or '')[:80])
+                    for card in cards if card.get('type') == 'tile' and card.get('entity') in allowed][:12]
+        if not selected:
+            return []
+        rows = []
+        for entity in dict.fromkeys(entity for entity, _ in selected):
+            key = json.dumps(entity)
+            rows.append(key + ':{"value":states(' + key + '),'
+                        '"unit":state_attr(' + key + ',"unit_of_measurement"),'
+                        '"label":state_attr(' + key + ',"friendly_name")}')
+        states = self.home_template('{{ {' + ','.join(rows) + '} | to_json }}', timeout=2)
+        return [{'label': (name or str(states[entity]['label'] or entity))[:80],
+                 'value': str(states[entity]['value'])[:64],
+                 'unit': str(states[entity]['unit'] or '')[:16]}
+                for entity, name in selected]
+
+    def dashboard_v2(self):
+        dashboard = self.home['dashboard']
+        sensors = {entity for entity in dashboard['entities'] if SENSOR_ENTITY.fullmatch(entity)}
+        lights = {entity for entity in dashboard.get('lights', []) if LIGHT_ENTITY.fullmatch(entity)}
+        definition = self.dashboard_config()
+        views = []
+        states_needed = set()
+
+        def cards(items, depth=0):
+            found = []
+            for card in items[:32]:
+                if not isinstance(card, dict):
+                    continue
+                kind, entity = card.get('type'), card.get('entity')
+                name = str(card.get('name') or '')[:80]
+                if entity is not None and not isinstance(entity, str):
+                    continue
+                if kind == 'grid' and depth == 0:
+                    nested = cards(card.get('cards', []), depth + 1)
+                    if nested:
+                        found.append({'type': 'grid', 'cards': nested,
+                                      'columns': bounded_int(card.get('columns'), 3, 1, 4),
+                                      'square': card.get('square', True) is not False,
+                                      'title': str(card.get('title') or '')[:80]})
+                elif kind == 'tile' and entity in sensors:
+                    states_needed.add(entity)
+                    found.append({'type': kind, 'entity': entity, 'label': name})
+                elif kind == 'history-graph':
+                    entries = card.get('entities', [])
+                    entry = entries[0] if isinstance(entries, list) and entries else None
+                    sensor = entry.get('entity') if isinstance(entry, dict) else entry
+                    if isinstance(sensor, str) and sensor in sensors and sensor.startswith('sensor.'):
+                        states_needed.add(sensor)
+                        found.append({'type': kind, 'entity': sensor,
+                                      'label': str(card.get('title') or '')[:80],
+                                      'hours': bounded_int(card.get('hours_to_show'), 24, 1, 168)})
+                elif kind == 'button' and entity in lights:
+                    states_needed.add(entity)
+                    action = card.get('tap_action', {})
+                    if not isinstance(action, dict):
+                        action = {'action': 'none'}
+                    mode = action.get('action', 'toggle')
+                    service = action.get('perform_action')
+                    if (mode == 'perform-action' and service in ('light.turn_on', 'light.turn_off')
+                            and action.get('target', {'entity_id': entity}) == {'entity_id': entity}
+                            and not action.get('data')):
+                        mode = service.split('.')[1]
+                    found.append({'type': kind, 'entity': entity, 'label': name,
+                                  'icon': str(card.get('icon') or '')[:80],
+                                  'show_icon': card.get('show_icon', True) is not False,
+                                  'show_name': card.get('show_name', True) is not False,
+                                  'action': mode if isinstance(mode, str) and mode in LIGHT_ACTIONS else ''})
+            return found
+
+        for view in definition['views'][:12]:
+            path = view.get('path', '')
+            if not isinstance(path, str) or not VIEW_PATH.fullmatch(path):
+                continue
+            content = list(view.get('cards', []))
+            for section in view.get('sections', []):
+                content.extend(section.get('cards', []))
+            visible = cards(content)
+            if visible:
+                views.append({'path': path, 'title': str(view.get('title') or path)[:48], 'cards': visible})
+        states = self.dashboard_states(states_needed)
+
+        def populate(items):
+            for card in items:
+                if card['type'] == 'grid':
+                    populate(card['cards'])
+                    continue
+                entity = card['entity']
+                state = states[entity]
+                card['label'] = (card['label'] or str(state['name'] or entity))[:80]
+                card['value'] = str(state['value'])[:64]
+                card['unit'] = str(state['unit'] or '')[:16]
+                if card['type'] == 'button':
+                    card['icon'] = (card['icon'] or str(state['icon'] or 'mdi:lightbulb'))[:80]
+                if card['type'] == 'tile':
+                    card['history'] = state['device_class'] in ('temperature', 'humidity') or card['unit'] in ('°C', '°F')
+
+        for view in views:
+            populate(view['cards'])
+        return {'start': dashboard['view'], 'views': views}
+
+    def dashboard_states(self, entities):
+        if not entities:
+            return {}
+        rows = []
+        for entity in sorted(entities):
+            key = json.dumps(entity)
+            fields = {'name': 'friendly_name', 'unit': 'unit_of_measurement',
+                      'icon': 'icon', 'device_class': 'device_class'}
+            parts = ['"value":states(' + key + ')']
+            parts.extend(json.dumps(field) + ':state_attr(' + key + ',' + json.dumps(attr) + ')'
+                         for field, attr in fields.items())
+            rows.append(key + ':{' + ','.join(parts) + '}')
+        return self.home_template('{{ {' + ','.join(rows) + '} | to_json }}', timeout=2)
+
+    def dashboard_history(self, entity, hours):
+        if not SENSOR_ENTITY.fullmatch(entity) or entity not in self.home['dashboard']['entities']:
+            raise KeyError('Sensor not configured')
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(hours=hours)
+        rows = self.home_websocket({'type': 'history/history_during_period',
+                                    'entity_ids': [entity], 'start_time': start.isoformat(),
+                                    'end_time': end.isoformat(), 'minimal_response': True,
+                                    'no_attributes': True, 'significant_changes_only': False}, timeout=3)
+        start_seconds = int(start.timestamp())
+        buckets = {}
+        for reading in rows.get(entity, []):
+            try:
+                stamp = int(reading.get('lc', reading.get('lu')))
+            except (ValueError, KeyError, TypeError):
+                continue
+            try:
+                value = float(reading['s'])
+                if not math.isfinite(value):
+                    value = None
+            except (ValueError, KeyError, TypeError):
+                value = None
+            if stamp <= int(end.timestamp()):
+                stamp = max(start_seconds, stamp)
+                buckets[(stamp - start_seconds) * 179 // (hours * 3600)] = [stamp, value]
+        points = list(buckets.values())
+        if points and points[-1][1] is not None and points[-1][0] < int(end.timestamp()):
+            points.append([int(end.timestamp()), points[-1][1]])
+        return {'start': start_seconds, 'end': int(end.timestamp()), 'points': points}
+
+    def dashboard_light(self, entity, action):
+        if (not LIGHT_ENTITY.fullmatch(entity) or entity not in self.home['dashboard'].get('lights', [])
+                or action not in LIGHT_ACTIONS):
+            raise KeyError('Light action not configured')
+        self.home_websocket({'type': 'call_service', 'domain': 'light', 'service': action,
+                             'target': {'entity_id': entity}}, timeout=4)
+        return {'value': self.dashboard_states({entity})[entity]['value']}
+
+    def home_panel(self):
         # The configured sensors are the only Home Assistant data returned to the frame.
         rows = []
         for room in self.home['rooms']:
@@ -267,13 +475,15 @@ class ImmichGateway:
                 '"temperature":states(' + temperature + ')|float(none),'
                 '"humidity":states(' + humidity + ')|float(none)}'
             )
-        template = '{{ [' + ','.join(rows) + '] | to_json }}'
-        req = Request(address + '/api/template', json.dumps({'template': template}).encode(), {
+        return self.home_template('{{ [' + ','.join(rows) + '] | to_json }}')
+
+    def home_template(self, template, timeout=5):
+        req = Request(self.home_address() + '/api/template', json.dumps({'template': template}).encode(), {
             'Authorization': 'Bearer ' + self.home['token'],
             'Content-Type': 'application/json',
             'User-Agent': 'Zoom.me Gateway',
         })
-        with self.opener.open(req, timeout=5) as response:
+        with self.opener.open(req, timeout=timeout) as response:
             data = response.read(32769)
         if len(data) > 32768:
             raise ValueError('Home Assistant response too large')
@@ -330,6 +540,15 @@ def handler(gateway, management=None, *, settings_signer=False):
                     return
                 if self.path == '/v1/photos':
                     self.respond(200, gateway.manifest())
+                elif self.path == '/v1/home/dashboard' and gateway.home and gateway.home.get('dashboard'):
+                    self.respond(200, json.dumps(gateway.home_dashboard()).encode())
+                elif self.path == '/v2/home/dashboard' and gateway.home and gateway.home.get('dashboard'):
+                    self.respond(200, json.dumps(gateway.dashboard_v2()).encode())
+                elif self.path.startswith('/v2/home/history?') and gateway.home and gateway.home.get('dashboard'):
+                    query = parse_qs(urlsplit(self.path).query)
+                    entity = query['entity'][0]
+                    hours = bounded_int(int(query['hours'][0]), 24, 1, 168)
+                    self.respond(200, json.dumps(gateway.dashboard_history(entity, hours)).encode())
                 elif self.path == '/v1/home' and gateway.home:
                     self.respond(200, json.dumps(gateway.home_panel()).encode())
                 elif self.path.startswith('/v1/photo/'):
@@ -343,6 +562,38 @@ def handler(gateway, management=None, *, settings_signer=False):
                 self.respond(404, b'{"error":"not_found"}')
             except (HTTPException, OSError, ValueError, TypeError, sqlite3.Error) as exc:
                 logging.warning('Gateway upstream failure: %s', type(exc).__name__)
+                self.respond(502, b'{"error":"upstream_unavailable"}')
+
+        def do_POST(self):
+            if self.path != '/v2/home/light':
+                self.send_error(501, "Unsupported method ('POST')")
+                return
+            if not gateway.home or not gateway.home.get('dashboard'):
+                self.respond(404, b'{"error":"not_found"}')
+                return
+            if not gateway.authorized(self.headers.get('Authorization')):
+                self.respond(401, b'{"error":"unauthorized"}')
+                return
+            length = self.headers.get('Content-Length', '')
+            if self.headers.get_content_type() != 'application/json' or not length.isdecimal() or len(length) > 3:
+                self.respond(400, b'{"error":"invalid_request"}')
+                return
+            try:
+                self.connection.settimeout(4)
+                data = json.loads(self.rfile.read(int(length)))
+                entity, action = data['entity'], data['action']
+                if not isinstance(entity, str) or not isinstance(action, str):
+                    raise ValueError('Invalid light request')
+            except (KeyError, ValueError, TypeError, OSError):
+                self.respond(400, b'{"error":"invalid_request"}')
+                return
+            try:
+                result = gateway.dashboard_light(entity, action)
+                self.respond(200, json.dumps(result).encode())
+            except KeyError:
+                self.respond(404, b'{"error":"not_found"}')
+            except (HTTPException, OSError, TypeError, ValueError) as exc:
+                logging.warning('Light action failed: %s', type(exc).__name__)
                 self.respond(502, b'{"error":"upstream_unavailable"}')
 
         def log_message(self, fmt, *args):

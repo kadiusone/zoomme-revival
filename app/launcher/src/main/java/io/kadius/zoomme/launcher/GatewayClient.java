@@ -5,10 +5,12 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileInputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.IOException;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -29,7 +31,26 @@ final class GatewayClient {
         cache=new File(storage,"immich-"+name);if(!cache.isDirectory()&&!cache.mkdirs())throw new IOException("Brak miejsca na cache");
     }
     private byte[] read(InputStream in,int max)throws IOException{try{ByteArrayOutputStream b=new ByteArrayOutputStream();byte[] chunk=new byte[8192];int n;while((n=in.read(chunk))!=-1){if(b.size()+n>max)throw new IOException("Za duży plik");b.write(chunk,0,n);}return b.toByteArray();}finally{in.close();}}
-    private byte[] get(String path,int max)throws IOException{HttpURLConnection c=(HttpURLConnection)new URL(base+path).openConnection();try{c.setInstanceFollowRedirects(false);c.setConnectTimeout(5000);c.setReadTimeout(7000);c.setRequestProperty("Authorization","Bearer "+token);if(c.getResponseCode()!=200)throw new IOException("HTTP "+c.getResponseCode());return read(c.getInputStream(),max);}finally{c.disconnect();}}
+    private byte[] get(String path, int max) throws IOException {
+        return get(path, max, false);
+    }
+
+    private byte[] get(String path, int max, boolean optional) throws IOException {
+        HttpURLConnection connection = (HttpURLConnection) new URL(base + path).openConnection();
+        try {
+            connection.setInstanceFollowRedirects(false);
+            connection.setConnectTimeout(5000);
+            connection.setReadTimeout(7000);
+            connection.setRequestProperty("Authorization", "Bearer " + token);
+            int code = connection.getResponseCode();
+            if (optional && code == 404) return null;
+            if (code != 200) throw new IOException("HTTP " + code);
+            return read(connection.getInputStream(), max);
+        } finally {
+            connection.disconnect();
+        }
+    }
+
     private void save(File path,byte[] content)throws IOException{File temp=new File(path.getPath()+".tmp");FileOutputStream stream=new FileOutputStream(temp);try{stream.write(content);}finally{stream.close();}if(!temp.renameTo(path)){temp.delete();throw new IOException("Nie można zapisać cache");}}
     private ArrayList<String> parse(byte[] data)throws Exception{JSONArray a=new JSONObject(new String(data,"UTF-8")).getJSONArray("ids");ArrayList<String> result=new ArrayList<String>();for(int i=0;i<a.length();i++){String id=a.getString(i);if(id.matches(UUID)&&!result.contains(id))result.add(id);}return result;}
     ArrayList<String> refresh()throws Exception{byte[] data=get("/v1/photos",2097152);ArrayList<String> ids=parse(data);save(new File(cache,"manifest.json"),data);File[] files=cache.listFiles();if(files!=null)for(File f:files){String n=f.getName();if(n.endsWith(".img")&&!ids.contains(n.substring(0,n.length()-4)))f.delete();}return ids;}
@@ -38,6 +59,47 @@ final class GatewayClient {
     JSONArray homePanel() throws Exception {
         return new JSONArray(new String(get("/v1/home", 32768), "UTF-8"));
     }
+    JSONArray homeDashboard() throws Exception {
+        byte[] response = get("/v1/home/dashboard", 32768, true);
+        return response == null ? null : new JSONArray(new String(response, "UTF-8"));
+    }
+
+    JSONObject homeViews() throws Exception {
+        byte[] response = get("/v2/home/dashboard", 131072, true);
+        return response == null ? null : new JSONObject(new String(response, "UTF-8"));
+    }
+
+    JSONObject homeHistory(String entity, int hours) throws Exception {
+        String path = "/v2/home/history?entity=" + URLEncoder.encode(entity, "UTF-8") + "&hours=" + hours;
+        return new JSONObject(new String(get(path, 32768), "UTF-8"));
+    }
+
+    String homeLight(String entity, String action) throws Exception {
+        HttpURLConnection connection = (HttpURLConnection) new URL(base + "/v2/home/light").openConnection();
+        try {
+            connection.setInstanceFollowRedirects(false);
+            connection.setConnectTimeout(5000);
+            connection.setReadTimeout(10000);
+            connection.setRequestMethod("POST");
+            connection.setRequestProperty("Authorization", "Bearer " + token);
+            connection.setRequestProperty("Content-Type", "application/json");
+            connection.setDoOutput(true);
+            JSONObject request = new JSONObject().put("entity", entity).put("action", action);
+            byte[] data = request.toString().getBytes("UTF-8");
+            OutputStream output = connection.getOutputStream();
+            try {
+                output.write(data);
+            } finally {
+                output.close();
+            }
+            int code = connection.getResponseCode();
+            if (code != 200) throw new IOException("HTTP " + code);
+            return new JSONObject(new String(read(connection.getInputStream(), 1024), "UTF-8")).getString("value");
+        } finally {
+            connection.disconnect();
+        }
+    }
+
     byte[] managementSettings() throws IOException { return get("/v1/manage/settings", 32768); }
     byte[] managementRelease() throws IOException { return get("/v1/manage/release", 32768); }
     byte[] managementApk(String digest) throws IOException {

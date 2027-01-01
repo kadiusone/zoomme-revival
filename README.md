@@ -4,7 +4,7 @@ Zoom.me Revival turns the discontinued Zoom.me ZM7WIFI into a local photo frame.
 
 - Start the slideshow automatically when the launcher opens. Previously viewed photos can play from the on-device cache when Wi-Fi is down.
 - Choose between edge-to-edge cropping and an uncropped image on a blurred background.
-- Tap a photo to see an optional Home Assistant sensor panel. The slideshow returns after inactivity.
+- Tap a photo to open an optional Home Assistant dashboard with sensor readings, charts, tabs, and light controls. The slideshow returns after inactivity.
 - Set daily screen sleep and wake times. The schedule operates while the device remains powered.
 - Publish signed settings and app updates through the gateway. Android asks for confirmation before installing an update.
 
@@ -32,9 +32,15 @@ Shuffle works for local photos (DCIM/ZOOM.ME and Pictures/ZoomMe), for the gatew
 
 With uploads enabled, an Immich outage can still return a complete catalog using the last matching album list and current uploads. This is different from losing frame Wi-Fi, when only previously cached files can play. A published upload does not confirm that the frame has shown or cached it. If the panel loses a write response, check the current library before retrying.
 
+## Home Assistant dashboard
+
+Create an editable dashboard in Home Assistant and connect it through the gateway. Use standard Tile, History graph, Grid, and Button cards. The frame reads the dashboard and current values when you open the panel. Tap a temperature or humidity reading for a full-screen 24-hour chart, then use **Wróć do widoku** to return to the same tab. Light buttons show the state reported by Home Assistant after a tap, with the label and icon controlled by the dashboard.
+
+See [dashboard setup and supported cards](docs/gateway.md#use-a-dashboard-view-as-the-panel).
+
 ## What was tested
 
-A ZM7WIFI ran the Immich slideshow, crop modes, sensor panel, scheduled screen sleep and wake, and a signed app update delivered over Wi-Fi. The slideshow also advanced after restarting the launcher with Wi-Fi disabled. A full power-loss startup remains unverified because the reference frame stayed running on its battery when its cables were disconnected.
+A ZM7WIFI ran the Immich slideshow, crop modes, sensor panel, scheduled screen sleep and wake, and a signed app update delivered over Wi-Fi. The slideshow also advanced after restarting the launcher with Wi-Fi disabled. The native dashboard was also tested through the permanent gateway on ZM7WIFI, including temperature and humidity charts, tab navigation, light state confirmation, and dashboard edits with the same installed APK. A full power-loss startup remains unverified because the reference frame stayed running on its battery when its cables were disconnected.
 
 Run the gateway tests with Pillow installed (`python3-pil` on Debian):
 

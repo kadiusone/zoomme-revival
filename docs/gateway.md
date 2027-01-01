@@ -111,3 +111,36 @@ Place a `home.json` file next to the gateway configuration. Use the following st
 ```
 
 Restrict the file to the gateway service account. In the Proxmox container use `/etc/zoomme-gateway/home.json`, owned by `root:zoomme` with mode `0640`. Restart the service after editing. The gateway renders only the configured sensor readings from Home Assistant. Its Home Assistant credential stays on the server.
+
+### Use a dashboard view as the panel
+
+Create an editable Home Assistant dashboard with an explicit URL path, such as `dashboard-ramka`. Give each view a URL path, such as `panel` or `history`. The launcher shows tabs for views containing supported cards and opens the configured starting view first.
+
+Install `websockets` 15.x for the gateway's Python interpreter (`apt install python3-websockets` on Debian 13). Add this optional property inside the existing `home.json` object and restart the gateway service. Keep the existing `url`, `token`, and `rooms` properties.
+
+```json
+"dashboard": {
+  "path": "dashboard-ramka",
+  "view": "panel",
+  "entities": [
+    "sensor.living_room_temperature",
+    "sensor.living_room_humidity"
+  ],
+  "lights": [
+    "light.living_room"
+  ]
+}
+```
+
+The gateway keeps the Home Assistant credential server-side and allows only the configured sensor and light entities. The credential needs read permission for sensors and their recorded history, and control permission for lights used by Button cards. When you add an entity to either list, restart the gateway before using it on the frame.
+
+| Card | Supported behavior |
+| --- | --- |
+| Tile (`tile`) | Shows the name, value, and unit of a configured `sensor.*` or `binary_sensor.*`. Tap a temperature or humidity tile to open a full-screen 24-hour chart. Use **Wróć do widoku** to return to the same tab. |
+| History graph (`history-graph`) | Shows the first configured sensor in the card's entity list. Set `hours_to_show` from 1 to 168 hours. Tap the chart for full-screen view. Home Assistant's Recorder supplies the data. |
+| Grid (`grid`) | Groups supported cards in one to four columns. Set `columns` and `square` in the card editor. The launcher supports one level of grid grouping. |
+| Button (`button`) | Controls a configured `light.*` entity. Set `show_name` and `show_icon` for name only, icon only, or both. The state label appears in all three modes. Supported tap actions are `toggle`, `light.turn_on`, and `light.turn_off` for the card entity. |
+
+Open or reopen the panel to load the latest layout and current readings. After a successful light action, the frame updates the state on the visible buttons for that light. The slideshow resumes after the configured inactivity interval.
+
+The launcher bundles Material Design Icons from `@mdi/font` 7.4.47. See the [upstream notice](../app/launcher/src/main/assets/mdi/LICENSE) and the [Apache 2.0 license](../app/launcher/src/main/assets/mdi/APACHE-2.0.txt).

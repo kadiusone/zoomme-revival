@@ -92,6 +92,70 @@ class GatewayTests(unittest.TestCase):
             self.assertIn(b'sensor.salon_temp', sent.data)
             self.assertIn(b'sensor.salon_humidity', sent.data)
 
+    def test_dashboard_tiles_follow_editor_order_and_gateway_entity_allowlist(self):
+        view = {'sections': [{'type': 'grid', 'cards': [
+            {'type': 'tile', 'entity': 'sensor.humidity', 'name': 'Wilgotność'},
+            {'type': 'tile', 'entity': 'sensor.private'},
+            {'type': 'entity', 'entity': 'sensor.temperature'},
+            {'type': 'tile', 'entity': 'sensor.temperature'},
+        ]}]}
+        states = {
+            'sensor.temperature': {'label': 'Temperatura', 'value': '22.4', 'unit': '°C'},
+            'sensor.humidity': {'label': 'Czujnik', 'value': '45', 'unit': '%'},
+        }
+        with patch.object(self.gw, 'home_template', return_value=states) as query:
+            self.assertEqual(self.gw.home_tiles(view, list(states)), [
+                {'label': 'Wilgotność', 'value': '45', 'unit': '%'},
+                {'label': 'Temperatura', 'value': '22.4', 'unit': '°C'},
+            ])
+            template = query.call_args.args[0]
+            self.assertNotIn('sensor.private', template)
+            self.assertNotIn('Wilgotność', template)
+
+
+    def test_dashboard_views_grid_and_light_appearance(self):
+        self.gw.home = {'dashboard': {'view': 'panel', 'entities': ['sensor.room'],
+                                      'lights': ['light.allowed']}}
+        definition = {'views': [
+            {'path': 'panel', 'title': 'Sterowanie', 'cards': [{'type': 'grid', 'columns': 2, 'square': False,
+                'cards': [{'type': 'tile', 'entity': 'sensor.room'},
+                          {'type': 'button', 'entity': 'light.allowed', 'show_name': False,
+                           'show_icon': True, 'icon': 'mdi:ceiling-light',
+                           'tap_action': {'action': 'toggle'}},
+                          {'type': 'button', 'entity': 'light.other'}]}]},
+            {'path': 'historia', 'title': 'Historia', 'cards': [
+                {'type': 'history-graph', 'entities': ['sensor.room'], 'hours_to_show': 12}]}
+        ]}
+        states = {
+            'sensor.room': {'name': 'Room', 'value': '20', 'unit': '°C', 'device_class': 'temperature', 'icon': None},
+            'light.allowed': {'name': 'Lamp', 'value': 'off', 'unit': None, 'icon': None, 'device_class': None},
+        }
+        with patch.object(self.gw, 'dashboard_config', return_value=definition),                 patch.object(self.gw, 'dashboard_states', return_value=states):
+            result = self.gw.dashboard_v2()
+        self.assertEqual([view['path'] for view in result['views']], ['panel', 'historia'])
+        grid = result['views'][0]['cards'][0]
+        self.assertEqual(grid['columns'], 2)
+        self.assertEqual(len(grid['cards']), 2)
+        self.assertTrue(grid['cards'][0]['history'])
+        self.assertFalse(grid['cards'][1]['show_name'])
+        self.assertEqual(grid['cards'][1]['icon'], 'mdi:ceiling-light')
+        self.assertEqual(result['views'][1]['cards'][0]['hours'], 12)
+
+    def test_dashboard_light_only_calls_allowlisted_lights_and_supported_actions(self):
+        self.gw.home = {'dashboard': {'lights': ['light.allowed']}}
+        with patch.object(self.gw, 'home_websocket') as api, \
+                patch.object(self.gw, 'dashboard_states', return_value={'light.allowed': {'value': 'on'}}):
+            with self.assertRaises(KeyError):
+                self.gw.dashboard_light('light.other', 'toggle')
+            with self.assertRaises(KeyError):
+                self.gw.dashboard_light('light.allowed', 'set_brightness')
+            api.assert_not_called()
+            self.assertEqual(self.gw.dashboard_light('light.allowed', 'turn_on'), {'value': 'on'})
+            self.assertEqual(api.call_args.args[0],
+                             {'type': 'call_service', 'domain': 'light', 'service': 'turn_on',
+                              'target': {'entity_id': 'light.allowed'}})
+
+
 if __name__=='__main__': unittest.main()
 
 class HTTPGatewayTests(unittest.TestCase):

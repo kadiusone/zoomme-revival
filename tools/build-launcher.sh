@@ -24,7 +24,7 @@ done
 "$JAVA_HOME/bin/jar" cf "$OUT/classes.jar" -C "$OUT/classes" .
 "$BUILD_TOOLS/d8" --min-api 17 --lib "$ANDROID_JAR" --output "$OUT/dex" "$OUT/classes.jar"
 rm -f "$OUT/unsigned.apk" "$OUT/aligned.apk" "$OUT/zoomme-launcher.apk" "$OUT/zoomme-launcher.apk.idsig"
-"$BUILD_TOOLS/aapt" package -f -M app/launcher/src/main/AndroidManifest.xml -I "$ANDROID_JAR" -F "$OUT/unsigned.apk"
+"$BUILD_TOOLS/aapt" package -f -M app/launcher/src/main/AndroidManifest.xml -A app/launcher/src/main/assets -I "$ANDROID_JAR" -F "$OUT/unsigned.apk"
 (cd "$OUT/dex" && "$BUILD_TOOLS/aapt" add "$OUT/unsigned.apk" classes.dex)
 "$BUILD_TOOLS/zipalign" -f 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
 KEYSTORE="$PROJECT_ROOT/.toolchain/debug.keystore"
